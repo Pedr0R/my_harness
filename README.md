@@ -49,7 +49,13 @@ my_harness/
 
 ## Configs
 
-1. Crie um arquivo `.env` na raiz do projeto (já incluso no `.gitignore`):
+1. Instale o pacote em modo editável (ou com `pipx install -e .` / `uv tool install -e .`) para habilitar o comando global `myhns`:
+
+```bash
+pip install -e .
+```
+
+2. Configure suas chaves de API em `~/.myhns/.env` (ou em `.env` na raiz do repositório em desenvolvimento):
 
 ```env
 GEMINI_API_KEY=sua_chave_gemini_aqui
@@ -58,25 +64,24 @@ GEMINI_API_KEY=sua_chave_gemini_aqui
 # OPENAI_API_KEY=sua_chave_openai_aqui
 ```
 
-2. Instale as dependências:
-
-```bash
-pip install google-genai httpx python-dotenv
-```
-
 ---
 
-Execute o chat interativo no terminal:
+Execute o chat interativo em qualquer diretório pelo comando global `myhns` (ou `python main.py` na raiz do repositório):
 
 ```bash
-python main.py
+myhns
+myhns --version
+myhns -C /caminho/do/projeto
+myhns --env-file /caminho/custom.env
 ```
 
-Para retomar uma sessão salva anteriormente em `.sessions/` (ou usar `last` para a mais recente):
+Por padrão, as sessões do comando global são salvas fora do projeto alvo em `~/.myhns/sessions/<workspace>/` para não sujar o `git status`. Para usar um diretório específico, passe `--sessions-dir <caminho>` ou defina `MYHNS_SESSIONS_DIR`.
+
+Para retomar uma sessão salva anteriormente (ou usar `last` para a mais recente):
 
 ```bash
-python main.py --session session_20261119_220000
-python main.py --session last
+myhns --session session_20261119_220000
+myhns --session last
 ```
 
 Opcionalmente, você pode escolher o provedor/modelo, informar outro diretório de sessões com `--sessions-dir <caminho>` ou desabilitar guardrails específicos:

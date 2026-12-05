@@ -1,15 +1,40 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
 import json
 import os
 import pathlib
 import re
+import tempfile
 from typing import Any
 
 
 DEFAULT_SESSIONS_DIR = ".sessions"
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def resolve_default_sessions_dir(
+    work_dir: str | pathlib.Path | None = None,
+    *,
+    home_dir: pathlib.Path | None = None,
+) -> pathlib.Path:
+    """Resolve o diretório padrão de sessões da CLI fora do repositório alvo."""
+    override = os.getenv("MYHNS_SESSIONS_DIR")
+    if override and override.strip():
+        return pathlib.Path(override.strip()).expanduser().resolve()
+
+    target = (pathlib.Path(work_dir) if work_dir is not None else pathlib.Path.cwd()).resolve()
+    slug = re.sub(r"[^a-z0-9]+", "-", target.name.lower()).strip("-")[:32].strip("-") or "workspace"
+    hash8 = hashlib.sha256(str(target).encode("utf-8")).hexdigest()[:8]
+    if home_dir is not None:
+        active_home = home_dir.expanduser().resolve()
+    else:
+        try:
+            active_home = pathlib.Path.home().resolve()
+        except RuntimeError:
+            active_home = pathlib.Path(tempfile.gettempdir()).resolve()
+    return active_home / ".myhns" / "sessions" / f"{slug}-{hash8}"
 
 
 def serialize_message(msg: dict[str, Any]) -> dict[str, Any]:

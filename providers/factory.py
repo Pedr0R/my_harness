@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import os
 from typing import Any
-from dotenv import load_dotenv
 
 from providers.base import ModelProvider
-
-load_dotenv()
+from providers.env import ensure_runtime_env_loaded
 
 
 def get_provider(name: str | None = None, **kwargs: Any) -> ModelProvider:
@@ -30,6 +28,7 @@ def get_provider(name: str | None = None, **kwargs: Any) -> ModelProvider:
             get_provider("gemini")
         ])
     """
+    ensure_runtime_env_loaded()
     provider_name = (name or os.getenv("DEFAULT_PROVIDER", "gemini")).lower().strip()
 
     if "fallback" in provider_name:

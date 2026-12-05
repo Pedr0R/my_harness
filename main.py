@@ -1,26 +1,66 @@
+from __future__ import annotations
+
 import argparse
-import asyncio
-import contextlib
-from datetime import datetime
+import importlib
 import pathlib
 import re
 import sys
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 
-from agent import Agent, AgentEvent, AgentLimitError, ApprovalAction, ApprovalDecision, EventType
-from guardrails import GuardrailsConfig, build_guardrails
-from providers import get_provider
 from session import (
     DEFAULT_SESSIONS_DIR,
     SESSION_ID_RE,
     generate_session_id,
     list_saved_sessions,
+    resolve_default_sessions_dir,
     resolve_session_path,
     resolve_session_target,
     restore_session_data as _restore_session_data,
     validate_session_id,
 )
-from tools import TOOL_SCHEMAS, build_tools
+
+if TYPE_CHECKING:
+    from agent import Agent, AgentEvent, ApprovalDecision
+    from guardrails import GuardrailsConfig
+
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "Agent": ("agent", "Agent"),
+    "AgentEvent": ("agent", "AgentEvent"),
+    "AgentLimitError": ("agent", "AgentLimitError"),
+    "ApprovalAction": ("agent", "ApprovalAction"),
+    "ApprovalDecision": ("agent", "ApprovalDecision"),
+    "EventType": ("agent", "EventType"),
+    "discover_context": ("agent", "discover_context"),
+    "GuardrailsConfig": ("guardrails", "GuardrailsConfig"),
+    "build_guardrails": ("guardrails", "build_guardrails"),
+    "get_provider": ("providers", "get_provider"),
+    "load_runtime_env": ("providers.env", "load_runtime_env"),
+    "TOOL_SCHEMAS": ("tools", "TOOL_SCHEMAS"),
+    "build_tools": ("tools", "build_tools"),
+    "_find_git_repo": ("workspace", "_find_git_repo"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve módulos pesados sob demanda para manter boot rápido da CLI."""
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    value = getattr(importlib.import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _attr(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 __all__ = [
@@ -29,11 +69,13 @@ __all__ = [
     "SESSION_ID_RE",
     "TerminalStreamRenderer",
     "build_guardrails_config",
+    "cli",
     "format_approval_prompt",
     "generate_session_id",
     "list_saved_sessions",
     "parse_approval_response",
     "parse_args",
+    "resolve_default_sessions_dir",
     "resolve_session_path",
     "resolve_session_target",
     "terminal_chat",
@@ -50,20 +92,20 @@ GUARDRAIL_CHOICES = (
 
 EXIT_COMMANDS = frozenset({"exit", "sair", "quit", "q"})
 
-_APPROVAL_RESPONSE_MAP: dict[str, ApprovalAction] = {
-    "": ApprovalAction.REJECT,
-    "n": ApprovalAction.REJECT,
-    "nao": ApprovalAction.REJECT,
-    "não": ApprovalAction.REJECT,
-    "no": ApprovalAction.REJECT,
-    "s": ApprovalAction.APPROVE,
-    "sim": ApprovalAction.APPROVE,
-    "y": ApprovalAction.APPROVE,
-    "yes": ApprovalAction.APPROVE,
-    "a": ApprovalAction.APPROVE_ALL,
-    "all": ApprovalAction.APPROVE_ALL,
-    "sempre": ApprovalAction.APPROVE_ALL,
-    "todos": ApprovalAction.APPROVE_ALL,
+_APPROVAL_RESPONSE_MAP: dict[str, str] = {
+    "": "reject",
+    "n": "reject",
+    "nao": "reject",
+    "não": "reject",
+    "no": "reject",
+    "s": "approve",
+    "sim": "approve",
+    "y": "approve",
+    "yes": "approve",
+    "a": "approve_all",
+    "all": "approve_all",
+    "sempre": "approve_all",
+    "todos": "approve_all",
 }
 
 _AUTO_APPROVE_VALUES: dict[str, bool] = {
@@ -114,7 +156,8 @@ class TerminalStreamRenderer:
         self._stream.flush()
 
     def handle(self, event: AgentEvent) -> None:
-        if event.type is EventType.TOKEN:
+        event_type_cls = _attr("EventType")
+        if event.type is event_type_cls.TOKEN:
             if not event.text:
                 return
             if not self._in_text_block:
@@ -125,7 +168,7 @@ class TerminalStreamRenderer:
             self._write(event.text)
             return
 
-        if event.type is EventType.TOOL_START:
+        if event.type is event_type_cls.TOOL_START:
             if self._in_text_block:
                 self._write("\n")
                 self._in_text_block = False
@@ -139,7 +182,7 @@ class TerminalStreamRenderer:
             self._write(f"\n[Executando ferramenta]: {tool_name}{detail}\n")
             return
 
-        if event.type is EventType.TOOL_END:
+        if event.type is event_type_cls.TOOL_END:
             tool_name = event.tool_name or "ferramenta"
             raw_lines = (event.tool_output or "").splitlines()
             first_line = raw_lines[0] if raw_lines else ""
@@ -147,7 +190,7 @@ class TerminalStreamRenderer:
             self._write(f"[Ferramenta concluída]: {tool_name} -> {preview}\n")
             return
 
-        if event.type is EventType.FINAL:
+        if event.type is event_type_cls.FINAL:
             self.final_text = event.text
             if self._in_text_block:
                 self._write("\n")
@@ -188,21 +231,25 @@ def format_approval_prompt(
 
 def parse_approval_response(raw: str) -> ApprovalDecision | None:
     """Interpreta a resposta do usuário ('s'/'n'/'a') em ApprovalDecision ou None se inválida."""
-    action = _APPROVAL_RESPONSE_MAP.get(raw.strip().lower())
-    if action is None:
+    action_value = _APPROVAL_RESPONSE_MAP.get(raw.strip().lower())
+    if action_value is None:
         return None
-    return ApprovalDecision(action=action)
+    action_cls = _attr("ApprovalAction")
+    decision_cls = _attr("ApprovalDecision")
+    return decision_cls(action=action_cls(action_value))
 
 
 async def _prompt_tool_approval(tool_name: str, args: dict[str, Any]) -> ApprovalDecision:
     """Solicita confirmação humana no terminal sem bloquear o event loop."""
+    import asyncio
+
     prompt = format_approval_prompt(tool_name, args)
     while True:
         try:
             raw = await asyncio.to_thread(input, f"\n[Aprovação] {prompt}")
         except EOFError:
             print("\n[Aprovação]: entrada encerrada (EOF); ação recusada.")
-            return ApprovalDecision(ApprovalAction.REJECT)
+            return _attr("ApprovalDecision")(_attr("ApprovalAction").REJECT)
 
         decision = parse_approval_response(raw)
         if decision is not None:
@@ -225,8 +272,64 @@ def _format_provider_error(exc: Exception) -> str:
     return f"[Erro ao consultar o provedor]: {type(exc).__name__}: {first_line}"
 
 
-def build_guardrails_config(disabled_guardrails: list[str] | None = None) -> GuardrailsConfig:
-    config = GuardrailsConfig.from_env()
+def _get_package_version() -> str:
+    """Resolve a versão instalada de my-harness com fallback local."""
+    import importlib.metadata
+
+    try:
+        return importlib.metadata.version("my-harness")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.1.0-dev"
+
+
+class _VersionAction(argparse.Action):
+    """Ação customizada para adiar importlib.metadata até --version ser solicitado."""
+
+    def __init__(
+        self,
+        option_strings: list[str],
+        dest: str = argparse.SUPPRESS,
+        default: str = argparse.SUPPRESS,
+        help: str = "show program's version number and exit",
+    ) -> None:
+        super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        del namespace, values, option_string
+        parser._print_message(f"myhns {_get_package_version()}\n", sys.stdout)
+        parser.exit(0)
+
+
+def _configure_utf8_streams() -> None:
+    """Reconfigura stdout/stderr para UTF-8 quando suportado pelo terminal."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _format_provider_label(provider: Any) -> str:
+    model_name = getattr(provider, "model_name", getattr(provider, "model", None))
+    cls_name = type(provider).__name__
+    return f"{cls_name} ({model_name})" if model_name else cls_name
+
+
+def build_guardrails_config(
+    disabled_guardrails: list[str] | None = None,
+    root_dir: pathlib.Path | None = None,
+) -> GuardrailsConfig:
+    config = _attr("GuardrailsConfig").from_env()
+    if root_dir is not None:
+        config.root_dir = pathlib.Path(root_dir).resolve()
     disabled = set(disabled_guardrails or [])
     if "all" in disabled:
         config.path_sandboxing = False
@@ -243,16 +346,34 @@ def build_guardrails_config(disabled_guardrails: list[str] | None = None) -> Gua
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Chat interativo no terminal com SWE-Agent.")
     parser.add_argument(
+        "-V",
+        "--version",
+        action=_VersionAction,
+    )
+    parser.add_argument(
+        "-C",
+        "--cwd",
+        dest="cwd",
+        default=None,
+        help="Diretório de trabalho alvo (padrão: diretório atual).",
+    )
+    parser.add_argument(
+        "--env-file",
+        dest="env_file",
+        default=None,
+        help="Arquivo .env explícito com variáveis e chaves de API.",
+    )
+    parser.add_argument(
         "-s",
         "--session",
         dest="session_id",
         default=None,
-        help="ID da sessão existente em .sessions/ para retomar a conversa.",
+        help="ID da sessão existente para retomar a conversa.",
     )
     parser.add_argument(
         "--sessions-dir",
-        default=DEFAULT_SESSIONS_DIR,
-        help=f"Diretório de armazenamento das sessões (padrão: {DEFAULT_SESSIONS_DIR}).",
+        default=None,
+        help="Diretório de armazenamento das sessões (padrão: ~/.myhns/sessions/<workspace>).",
     )
     parser.add_argument(
         "--provider",
@@ -296,9 +417,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _print_banner(resumed: bool, session_data: dict[str, Any], agent: Agent) -> None:
+def _print_banner(
+    resumed: bool,
+    session_data: dict[str, Any],
+    agent: Agent,
+    *,
+    workspace_dir: pathlib.Path | None = None,
+    checkpoint_status: str | None = None,
+) -> None:
     print("=" * 60)
     print("🤖 Chat Interativo com SWE-Agent")
+    if workspace_dir is not None:
+        print(f"Workspace: {workspace_dir}")
+    print(f"Provedor: {_format_provider_label(agent.model)}")
+    if checkpoint_status is not None:
+        print(f"Checkpoint Git: {checkpoint_status}")
     print("Comandos: digite 'exit' ou 'sair' para encerrar a conversa.")
     print("          digite 'memory' para visualizar a memória da sessão.")
     print("          digite '/load <session_id|last>' para carregar uma sessão salva.")
@@ -404,24 +537,45 @@ async def terminal_chat(
     model_name: str | None = None,
     auto_approve: bool = False,
     streaming: bool = True,
+    workspace_dir: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
+    import asyncio
+    import contextlib
+    from datetime import datetime
+
+    active_work_dir = (
+        pathlib.Path(workspace_dir).resolve()
+        if workspace_dir is not None
+        else pathlib.Path.cwd().resolve()
+    )
     provider_kwargs: dict[str, Any] = {"model": model_name} if model_name else {}
-    provider = get_provider(provider_name, **provider_kwargs)
-    guardrails_config = build_guardrails_config(disabled_guardrails)
-    agent = Agent(
+    provider = _attr("get_provider")(provider_name, **provider_kwargs)
+    guardrails_config = build_guardrails_config(disabled_guardrails, root_dir=active_work_dir)
+    discovered_ctx = _attr("discover_context")(active_work_dir)
+    base_instructions = (
+        "Você é um assistente de engenharia de software conciso e prestativo. "
+        f"Mantenha o contexto das mensagens anteriores.\nWorkspace ativo: {active_work_dir}"
+    )
+    instructions = f"{base_instructions}\n\n{discovered_ctx}" if discovered_ctx else base_instructions
+    agent = _attr("Agent")(
         name="SWE-Agent",
         model=provider,
-        instructions=(
-            "Você é um assistente de engenharia de software conciso e prestativo. "
-            "Mantenha o contexto das mensagens anteriores."
-        ),
-        guardrails=build_guardrails(guardrails_config),
-        tools=build_tools(),
-        tool_schemas=TOOL_SCHEMAS,
+        instructions=instructions,
+        guardrails=_attr("build_guardrails")(guardrails_config),
+        tools=_attr("build_tools")(active_work_dir),
+        tool_schemas=_attr("TOOL_SCHEMAS"),
         checkpointing=checkpointing,
+        workspace_dir=active_work_dir,
         auto_approve=auto_approve,
         approval_callback=_prompt_tool_approval,
     )
+
+    if not checkpointing:
+        checkpoint_status = "desabilitado (--no-checkpoint)"
+    elif _attr("_find_git_repo")(active_work_dir) is not None:
+        checkpoint_status = "ativo"
+    else:
+        checkpoint_status = "indisponível (diretório não-Git)"
 
     sessions_path = pathlib.Path(sessions_dir)
     resumed = False
@@ -462,7 +616,13 @@ async def terminal_chat(
         )
         return persisted_file
 
-    _print_banner(resumed, session_data, agent)
+    _print_banner(
+        resumed,
+        session_data,
+        agent,
+        workspace_dir=active_work_dir,
+        checkpoint_status=checkpoint_status,
+    )
 
     while True:
         try:
@@ -518,7 +678,7 @@ async def terminal_chat(
                 response = renderer.final_text
             else:
                 response = await agent.run(user_input)
-        except (AgentLimitError, StopIteration) as exc:
+        except (_attr("AgentLimitError"), StopIteration) as exc:
             if renderer is not None:
                 renderer.finish_on_interrupt()
             persist_session()
@@ -582,17 +742,71 @@ async def terminal_chat(
     return session_data
 
 
-if __name__ == "__main__":
-    cli_args = parse_args()
-    asyncio.run(
-        terminal_chat(
-            session_id=cli_args.session_id,
-            sessions_dir=cli_args.sessions_dir,
-            disabled_guardrails=cli_args.disable_guardrail,
-            checkpointing=cli_args.checkpointing,
-            provider_name=cli_args.provider,
-            model_name=cli_args.model,
-            auto_approve=cli_args.auto_approve,
-            streaming=cli_args.streaming,
-        )
+def cli(argv: list[str] | None = None) -> int:
+    """Entrypoint síncrono da CLI global `myhns` e de `python main.py`."""
+    _configure_utf8_streams()
+
+    try:
+        cli_args = parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code
+        return code if isinstance(code, int) else 1
+
+    if cli_args.cwd is not None:
+        work_dir = pathlib.Path(cli_args.cwd).expanduser().resolve()
+        if not work_dir.exists() or not work_dir.is_dir():
+            print(
+                f"Erro: diretório inválido em -C/--cwd: {cli_args.cwd}",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        work_dir = pathlib.Path.cwd().resolve()
+
+    try:
+        _attr("load_runtime_env")(env_file=cli_args.env_file)
+    except FileNotFoundError as exc:
+        print(f"Erro ao carregar arquivo de ambiente: {exc}", file=sys.stderr)
+        return 1
+
+    sessions_dir: str | pathlib.Path = (
+        cli_args.sessions_dir
+        if cli_args.sessions_dir is not None
+        else resolve_default_sessions_dir(work_dir)
     )
+
+    import asyncio
+
+    try:
+        asyncio.run(
+            terminal_chat(
+                session_id=cli_args.session_id,
+                sessions_dir=sessions_dir,
+                disabled_guardrails=cli_args.disable_guardrail,
+                checkpointing=cli_args.checkpointing,
+                provider_name=cli_args.provider,
+                model_name=cli_args.model,
+                auto_approve=cli_args.auto_approve,
+                streaming=cli_args.streaming,
+                workspace_dir=work_dir,
+            )
+        )
+    except KeyboardInterrupt:
+        print("\nSessão interrompida pelo usuário.", file=sys.stderr)
+        return 130
+    except SystemExit as exc:
+        code = exc.code
+        return code if isinstance(code, int) else 1
+    except Exception as exc:
+        print(
+            f"{_format_provider_error(exc)}\n"
+            "Verifique suas credenciais em ~/.myhns/.env, --env-file ou variáveis de ambiente.",
+            file=sys.stderr,
+        )
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())

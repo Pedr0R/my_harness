@@ -3,13 +3,10 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 import os
 from typing import Any
-from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
 from providers.base import ModelResponse, StreamChunk, ToolCall
-
-load_dotenv()
 
 
 class GeminiProvider:
