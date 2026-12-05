@@ -498,6 +498,7 @@ def _print_banner(
     print("Comandos: digite 'exit' ou 'sair' para encerrar a conversa.")
     print("          digite 'memory' para visualizar a memória da sessão.")
     print("          digite '/load <session_id|last>' para carregar uma sessão salva.")
+    print("          digite '/resume [session_id|last]' para retomar a última sessão salva.")
     print("          digite '/sessions' para listar as sessões salvas.")
     print("          digite '/undo' para desfazer as alterações do último turno.")
     print("          digite '/auto-approve [on|off]' para alternar aprovação automática.")
@@ -706,8 +707,12 @@ async def terminal_chat(
         if lower_cmd == "/sessions":
             _print_saved_sessions(sessions_path)
             continue
-        if lower_cmd == "/load" or lower_cmd.startswith("/load "):
-            loaded_result = _handle_load_command(user_input[5:].strip(), sessions_path, agent)
+        if lower_cmd in ("/load", "/resume") or lower_cmd.startswith(("/load ", "/resume ")):
+            if lower_cmd.startswith("/resume"):
+                raw_target = user_input[len("/resume") :].strip() or "last"
+            else:
+                raw_target = user_input[len("/load") :].strip()
+            loaded_result = _handle_load_command(raw_target, sessions_path, agent)
             if loaded_result is not None:
                 session_data, current_file = loaded_result
                 persisted_file = current_file

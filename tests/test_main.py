@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import pathlib
+import tempfile
 import threading
 import time
 import unittest
@@ -10,6 +12,7 @@ from unittest import mock
 
 from agent import AgentEvent, ApprovalAction, EventType
 import main
+from session import save_session_file
 
 
 class TestMultiAgentTerminalStreamRenderer(unittest.TestCase):
@@ -149,6 +152,56 @@ class TestSerializedApprovalPrompt(unittest.TestCase):
         cb = getattr(captured[0], "approval_callback")
         self.assertTrue(callable(getattr(cb, "for_agent", None)))
         self.assertTrue(isinstance(getattr(cb, "lock", None), asyncio.Lock))
+
+
+class TestResumeReplCommand(unittest.TestCase):
+    def test_resume_defaults_to_last_and_keeps_load_command_working(self) -> None:
+        class _NoCallProvider:
+            model = "fake"
+
+            async def complete(self, messages: object, tools: object) -> object:
+                del messages, tools
+                raise AssertionError("Model provider should not be called by /resume or /load")
+
+        with tempfile.TemporaryDirectory() as td:
+            sessions_dir = pathlib.Path(td) / "sessions"
+            save_session_file(
+                sessions_dir / "s_older.json",
+                n_turns=1,
+                cost=0.01,
+                messages=[{"role": "user", "content": "old"}],
+                metadata={
+                    "session_id": "s_older",
+                    "started_at": "2026-12-01T10:00:00",
+                    "updated_at": "2026-12-01T10:00:00",
+                    "history": [{"speaker": "user", "text": "old", "timestamp": "2026-12-01T10:00:00"}],
+                },
+            )
+            save_session_file(
+                sessions_dir / "s_newer.json",
+                n_turns=2,
+                cost=0.02,
+                messages=[{"role": "user", "content": "new"}],
+                metadata={
+                    "session_id": "s_newer",
+                    "started_at": "2026-12-02T10:00:00",
+                    "updated_at": "2026-12-02T10:00:00",
+                    "history": [{"speaker": "user", "text": "new", "timestamp": "2026-12-02T10:00:00"}],
+                },
+            )
+
+            out = io.StringIO()
+            with (
+                mock.patch("main.get_provider", return_value=_NoCallProvider()),
+                mock.patch("builtins.input", side_effect=["/resume", "/load s_older", "/resume s_newer", "exit"]),
+                contextlib.redirect_stdout(out),
+            ):
+                result = asyncio.run(main.terminal_chat(sessions_dir=sessions_dir, workspace_dir=td))
+
+        rendered = out.getvalue()
+        self.assertEqual(result["session_id"], "s_newer")
+        self.assertIn("[Sessão carregada]: s_newer", rendered)
+        self.assertIn("[Sessão carregada]: s_older", rendered)
 
 
 if __name__ == "__main__":

@@ -160,6 +160,7 @@ O workflow de CI no GitHub Actions (`.github/workflows/ci.yml`) executa automati
 - `memory`: Exibe o histórico de mensagens gravado na memória da sessão atual.
 - `/sessions`: Lista as sessões salvas em `.sessions/`.
 - `/load <session_id|last>`: Carrega uma sessão existente (ou `last` para a mais recente) sem reiniciar o terminal.
+- `/resume [session_id|last]`: Retoma a última sessão salva (padrão `last`) ou uma sessão específica pelo ID.
 - `/undo` (ou `/rollback`): Desfaz as alterações de arquivos realizadas pelo último turno concluído usando o checkpoint mais recente.
 - `/auto-approve [on|off]`: Ativa, desativa ou alterna a aprovação automática de chamadas de ferramentas na sessão atual.
 
