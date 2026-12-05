@@ -47,15 +47,50 @@ my_harness/
 
 ---
 
-## Configs
+## Instalação
 
-1. Instale o pacote em modo editável (ou com `pipx install -e .` / `uv tool install -e .`) para habilitar o comando global `myhns`:
+Pré-requisito: Python `>= 3.10`.
+
+Instale o pacote em modo editável uma única vez para registrar o comando global `myhns` (ou utilize `pipx install -e .` / `uv tool install -e .`):
 
 ```bash
+# A partir da raiz do repositório
+cd /caminho/para/my_harness
 pip install -e .
+
+# Ou diretamente de qualquer diretório
+pip install -e /caminho/para/my_harness
 ```
 
-2. Configure suas chaves de API em `~/.myhns/.env` (ou em `.env` na raiz do repositório em desenvolvimento):
+### Windows (PATH e instalação em modo de usuário)
+
+Se o `pip` exibir `Defaulting to user installation because normal site-packages is not writeable`, o executável `myhns.exe` será instalado na pasta `Scripts` do usuário (`%APPDATA%\Python\Python3XX\Scripts`), que pode não estar no `PATH`.
+
+Para incluir essa pasta automaticamente no `PATH` do usuário, execute no PowerShell e reabra o terminal:
+
+```powershell
+$scriptsDir = python -c "import sysconfig; print(sysconfig.get_path('scripts', 'nt_user'))"
+$userPath = [string][Environment]::GetEnvironmentVariable("Path", "User")
+if ($userPath -notlike "*$scriptsDir*") {
+    $newPath = ($userPath.TrimEnd(';') + ";" + $scriptsDir).TrimStart(';')
+    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+}
+```
+
+Como alternativa, abra o terminal como Administrador e execute `pip install -e /caminho/para/my_harness` para gravar o executável na pasta global `Scripts` do Python.
+
+### Verificar instalação
+
+Em qualquer diretório do sistema, valide que o comando global está acessível:
+
+```bash
+myhns --version
+myhns --help
+```
+
+## Configuração de Credenciais
+
+Configure suas chaves de API em `~/.myhns/.env` (no Windows, `%USERPROFILE%\.myhns\.env`):
 
 ```env
 GEMINI_API_KEY=sua_chave_gemini_aqui
@@ -64,7 +99,11 @@ GEMINI_API_KEY=sua_chave_gemini_aqui
 # OPENAI_API_KEY=sua_chave_openai_aqui
 ```
 
+Em instalações editáveis (`pip install -e`), caso `~/.myhns/.env` não exista ou não defina alguma variável, o `myhns` faz fallback para o `.env` da raiz de `my_harness`. Arquivos `.env` presentes dentro de projetos externos onde você executa o `myhns` são ignorados de propósito.
+
 ---
+
+## Uso
 
 Execute o chat interativo em qualquer diretório pelo comando global `myhns` (ou `python main.py` na raiz do repositório):
 
