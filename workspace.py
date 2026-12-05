@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from enum import Enum
 import functools
@@ -172,6 +173,31 @@ def _prune_empty_parents(
         parent = parent.parent
 
 
+def _build_exclude_pathspecs(excluded_dirs: frozenset[str]) -> list[str]:
+    return [f":(exclude,glob)**/{d}/**" for d in sorted(excluded_dirs)]
+
+
+def _run_git_command(
+    args: list[str],
+    *,
+    cwd: pathlib.Path | None,
+    index_file: pathlib.Path | None = None,
+    input_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    env: dict[str, str] | None = None
+    if index_file is not None:
+        env = os.environ.copy()
+        env["GIT_INDEX_FILE"] = str(index_file)
+    return subprocess.run(
+        [_resolve_git_executable(), *args],
+        cwd=cwd,
+        env=env,
+        input=input_bytes,
+        capture_output=True,
+        check=False,
+    )
+
+
 class WorkspaceCheckpoint:
     """Snapshot e rollback idempotente de workspace usando Git tree plumbing com GIT_INDEX_FILE temporário."""
 
@@ -229,20 +255,10 @@ class WorkspaceCheckpoint:
         *,
         index_file: pathlib.Path | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
-        env: dict[str, str] | None = None
-        if index_file is not None:
-            env = os.environ.copy()
-            env["GIT_INDEX_FILE"] = str(index_file)
-        return subprocess.run(
-            [_resolve_git_executable(), *args],
-            cwd=self.repo_root,
-            env=env,
-            capture_output=True,
-            check=False,
-        )
+        return _run_git_command(args, cwd=self.repo_root, index_file=index_file)
 
     def _exclude_pathspecs(self) -> list[str]:
-        return [f":(exclude,glob)**/{d}/**" for d in sorted(self.excluded_dirs)]
+        return _build_exclude_pathspecs(self.excluded_dirs)
 
     def snapshot(self) -> bool:
         """Captura uma árvore Git imutável do estado atual do workspace sem alterar .git/index ou git stash."""
@@ -428,4 +444,281 @@ class WorkspaceCheckpoint:
                 self.rollback()
             else:
                 self.commit()
+        return False
+
+
+class WorktreeUnavailableError(RuntimeError):
+    """Erro lançado quando não é possível criar ou operar um git worktree isolado."""
+
+
+@dataclass(frozen=True)
+class WorktreeResult:
+    """Resultado estruturado de validação e aplicação de alterações de um worktree."""
+
+    ok: bool
+    path: pathlib.Path | None
+    message: str
+    patch: str = ""
+
+
+class SubagentWorktree:
+    """Gerenciador de ciclo de vida para workspaces temporários isolados via `git worktree`."""
+
+    def __init__(
+        self,
+        root_dir: str | pathlib.Path | None = None,
+        *,
+        base_ref: str = "HEAD",
+        worktrees_dir: str | pathlib.Path | None = None,
+        prefix: str = "my_harness_wt_",
+        excluded_dirs: frozenset[str] = frozenset({".sessions"}),
+    ) -> None:
+        self._root_dir: pathlib.Path | None = pathlib.Path(root_dir) if root_dir is not None else None
+        self.base_ref: str = base_ref
+        self._worktrees_dir: pathlib.Path | None = (
+            pathlib.Path(worktrees_dir) if worktrees_dir is not None else None
+        )
+        self._prefix: str = prefix
+        self.excluded_dirs: frozenset[str] = _normalize_excluded_dirs(frozenset(excluded_dirs))
+        self.repo_root: pathlib.Path | None = None
+        self._git_dir: pathlib.Path | None = None
+        self.path: pathlib.Path | None = None
+        self._base_commit: str | None = None
+        self._created: bool = False
+        self._cleaned: bool = False
+
+    @property
+    def is_active(self) -> bool:
+        return self._created and not self._cleaned and self.path is not None and self.path.is_dir()
+
+    def _run_git(
+        self,
+        args: list[str],
+        *,
+        cwd: pathlib.Path,
+        index_file: pathlib.Path | None = None,
+        input_bytes: bytes | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        return _run_git_command(args, cwd=cwd, index_file=index_file, input_bytes=input_bytes)
+
+    def create(self) -> pathlib.Path:
+        """Cria um worktree Git desconectado (detached) isolado em diretório temporário."""
+        if self.is_active and self.path is not None:
+            return self.path
+
+        start_dir = self._root_dir if self._root_dir is not None else pathlib.Path.cwd()
+        found = _find_git_repo(start_dir)
+        if found is None:
+            raise WorktreeUnavailableError(
+                f"Diretório não pertence a um repositório Git: {start_dir}"
+            )
+
+        repo_root, git_dir = found
+        try:
+            rev_res = self._run_git(
+                ["rev-parse", "--verify", f"{self.base_ref}^{{commit}}"],
+                cwd=repo_root,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            raise WorktreeUnavailableError(f"Falha ao executar git em {repo_root}: {exc}") from exc
+
+        if rev_res.returncode != 0:
+            stderr = rev_res.stderr.decode("utf-8", errors="replace").strip()
+            raise WorktreeUnavailableError(
+                f"Referência base inválida para worktree ({self.base_ref!r}): {stderr}"
+            )
+
+        base_commit = rev_res.stdout.decode("utf-8", errors="replace").strip()
+        if not base_commit:
+            raise WorktreeUnavailableError(
+                f"Não foi possível resolver o commit base ({self.base_ref!r})."
+            )
+
+        parent_dir: pathlib.Path | None = None
+        if self._worktrees_dir is not None:
+            parent_dir = self._worktrees_dir.resolve()
+            parent_dir.mkdir(parents=True, exist_ok=True)
+
+        wt_path = pathlib.Path(
+            tempfile.mkdtemp(
+                prefix=self._prefix,
+                dir=str(parent_dir) if parent_dir is not None else None,
+            )
+        ).resolve()
+
+        try:
+            add_res = self._run_git(
+                ["worktree", "add", "--detach", str(wt_path), base_commit],
+                cwd=repo_root,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            shutil.rmtree(wt_path, ignore_errors=True)
+            raise WorktreeUnavailableError(f"Falha ao criar git worktree: {exc}") from exc
+
+        if add_res.returncode != 0:
+            shutil.rmtree(wt_path, ignore_errors=True)
+            stderr = add_res.stderr.decode("utf-8", errors="replace").strip()
+            raise WorktreeUnavailableError(f"Falha ao criar git worktree em {wt_path}: {stderr}")
+
+        self.repo_root = repo_root
+        self._git_dir = git_dir
+        self.path = wt_path
+        self._base_commit = base_commit
+        self._created = True
+        self._cleaned = False
+        return wt_path
+
+    def diff(self) -> str:
+        """Gera patch unificado do worktree (incluindo novos arquivos) sem alterar o índice real."""
+        if not self.is_active or self.path is None or self._base_commit is None:
+            raise WorktreeUnavailableError("Worktree não está ativo.")
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="my_harness_wtdiff_") as tmp_dir:
+                temp_index = pathlib.Path(tmp_dir) / "index"
+                read_res = self._run_git(
+                    ["read-tree", self._base_commit],
+                    cwd=self.path,
+                    index_file=temp_index,
+                )
+                if read_res.returncode != 0:
+                    stderr = read_res.stderr.decode("utf-8", errors="replace").strip()
+                    raise WorktreeUnavailableError(f"Falha ao inicializar índice de diff: {stderr}")
+
+                add_cmd = ["add", "-A", "--", ".", *_build_exclude_pathspecs(self.excluded_dirs)]
+                add_res = self._run_git(add_cmd, cwd=self.path, index_file=temp_index)
+                if add_res.returncode != 0:
+                    stderr = add_res.stderr.decode("utf-8", errors="replace").strip()
+                    raise WorktreeUnavailableError(f"Falha ao coletar alterações do worktree: {stderr}")
+
+                diff_res = self._run_git(
+                    ["diff", "--cached", "--binary", self._base_commit],
+                    cwd=self.path,
+                    index_file=temp_index,
+                )
+                if diff_res.returncode != 0:
+                    stderr = diff_res.stderr.decode("utf-8", errors="replace").strip()
+                    raise WorktreeUnavailableError(f"Falha ao gerar diff do worktree: {stderr}")
+
+                return diff_res.stdout.decode("utf-8", errors="replace")
+        except (FileNotFoundError, OSError) as exc:
+            raise WorktreeUnavailableError(f"Erro ao calcular diff do worktree: {exc}") from exc
+
+    def apply_to_parent(self) -> WorktreeResult:
+        """Valida com `git apply --check` e aplica o patch do worktree no repositório pai."""
+        if not self.is_active or self.repo_root is None:
+            return WorktreeResult(
+                ok=False,
+                path=self.path,
+                message="Worktree não está ativo.",
+                patch="",
+            )
+
+        patch = self.diff()
+        if not patch.strip():
+            return WorktreeResult(
+                ok=True,
+                path=self.path,
+                message="Nenhuma alteração no worktree para aplicar.",
+                patch="",
+            )
+
+        patch_bytes = patch.encode("utf-8")
+        try:
+            check_res = self._run_git(
+                ["apply", "--check", "--whitespace=nowarn", "-"],
+                cwd=self.repo_root,
+                input_bytes=patch_bytes,
+            )
+            if check_res.returncode != 0:
+                stderr = check_res.stderr.decode("utf-8", errors="replace").strip()
+                return WorktreeResult(
+                    ok=False,
+                    path=self.path,
+                    message=f"Falha na validação do patch no repositório pai: {stderr}",
+                    patch=patch,
+                )
+
+            apply_res = self._run_git(
+                ["apply", "--whitespace=nowarn", "-"],
+                cwd=self.repo_root,
+                input_bytes=patch_bytes,
+            )
+            if apply_res.returncode != 0:
+                stderr = apply_res.stderr.decode("utf-8", errors="replace").strip()
+                return WorktreeResult(
+                    ok=False,
+                    path=self.path,
+                    message=f"Falha ao aplicar patch no repositório pai: {stderr}",
+                    patch=patch,
+                )
+        except (FileNotFoundError, OSError) as exc:
+            return WorktreeResult(
+                ok=False,
+                path=self.path,
+                message=f"Erro ao aplicar patch no repositório pai: {exc}",
+                patch=patch,
+            )
+
+        return WorktreeResult(
+            ok=True,
+            path=self.path,
+            message=f"Alterações do worktree aplicadas com sucesso em {self.repo_root}.",
+            patch=patch,
+        )
+
+    def cleanup(self) -> None:
+        """Remove o worktree e limpa metadados do Git de forma idempotente."""
+        removed_cleanly = False
+        if self.repo_root is not None and self.path is not None:
+            try:
+                remove_res = self._run_git(
+                    ["worktree", "remove", "--force", str(self.path)],
+                    cwd=self.repo_root,
+                )
+                if remove_res.returncode == 0 and not self.path.exists():
+                    removed_cleanly = True
+            except (FileNotFoundError, OSError):
+                pass
+
+        if self.path is not None and self.path.exists():
+            shutil.rmtree(self.path, ignore_errors=True)
+
+        if self.repo_root is not None and not removed_cleanly:
+            try:
+                self._run_git(["worktree", "prune"], cwd=self.repo_root)
+            except (FileNotFoundError, OSError):
+                pass
+
+        self._cleaned = True
+        self._created = False
+
+    def __enter__(self) -> SubagentWorktree:
+        self.create()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool:
+        self.cleanup()
+        return False
+
+    async def __aenter__(self) -> SubagentWorktree:
+        await asyncio.to_thread(self.create)
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool:
+        try:
+            await asyncio.to_thread(self.cleanup)
+        except BaseException:
+            self.cleanup()
+            raise
         return False

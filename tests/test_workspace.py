@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import asyncio
 import pathlib
 import subprocess
 import tempfile
 import time
 import unittest
 
-from workspace import CheckpointState, WorkspaceCheckpoint
+from workspace import (
+    CheckpointState,
+    SubagentWorktree,
+    WorktreeUnavailableError,
+    WorkspaceCheckpoint,
+)
+
+
+def _count_worktrees(repo: pathlib.Path) -> int:
+    stdout = _git(repo, "worktree", "list", "--porcelain").stdout
+    return sum(1 for line in stdout.splitlines() if line.startswith("worktree "))
 
 
 def _git(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -247,6 +258,167 @@ class TestWorkspaceCheckpoint(unittest.TestCase):
             250.0,
             f"Warm snapshot median {median_ms:.1f}ms exceeded 250ms budget (samples={timings_ms})",
         )
+
+
+class TestSubagentWorktree(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name).resolve()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_parallel_worktrees_isolate_edits_to_same_filename_and_parent_checkout(self) -> None:
+        repo = self.root / "parallel_repo"
+        _init_git_repo(repo)
+
+        with SubagentWorktree(root_dir=repo) as wt_a, SubagentWorktree(root_dir=repo) as wt_b:
+            self.assertTrue(wt_a.is_active)
+            self.assertTrue(wt_b.is_active)
+            self.assertIsNotNone(wt_a.path)
+            self.assertIsNotNone(wt_b.path)
+            assert wt_a.path is not None and wt_b.path is not None
+            self.assertNotEqual(wt_a.path, wt_b.path)
+            self.assertEqual(_count_worktrees(repo), 3)
+
+            (wt_a.path / "tracked.txt").write_text("edit from A\n", encoding="utf-8")
+            (wt_a.path / "new_note.txt").write_text("note from A\n", encoding="utf-8")
+
+            (wt_b.path / "tracked.txt").write_text("edit from B\n", encoding="utf-8")
+            (wt_b.path / "new_note.txt").write_text("note from B\n", encoding="utf-8")
+
+            self.assertEqual((wt_a.path / "tracked.txt").read_text(encoding="utf-8"), "edit from A\n")
+            self.assertEqual((wt_a.path / "new_note.txt").read_text(encoding="utf-8"), "note from A\n")
+            self.assertEqual((wt_b.path / "tracked.txt").read_text(encoding="utf-8"), "edit from B\n")
+            self.assertEqual((wt_b.path / "new_note.txt").read_text(encoding="utf-8"), "note from B\n")
+
+            self.assertEqual((repo / "tracked.txt").read_text(encoding="utf-8"), "initial content\n")
+            self.assertFalse((repo / "new_note.txt").exists())
+
+            path_a = wt_a.path
+            path_b = wt_b.path
+
+        self.assertFalse(wt_a.is_active)
+        self.assertFalse(wt_b.is_active)
+        self.assertFalse(path_a.exists())
+        self.assertFalse(path_b.exists())
+        self.assertEqual(_count_worktrees(repo), 1)
+
+    def test_diff_captures_tracked_and_untracked_without_mutating_index_and_apply_to_parent(self) -> None:
+        repo = self.root / "diff_apply_repo"
+        _init_git_repo(repo)
+
+        with SubagentWorktree(root_dir=repo) as wt:
+            assert wt.path is not None
+            empty_res = wt.apply_to_parent()
+            self.assertTrue(empty_res.ok)
+            self.assertEqual(empty_res.patch, "")
+
+            (wt.path / "tracked.txt").write_text("updated by subagent\n", encoding="utf-8")
+            nested = wt.path / "sub" / "created.txt"
+            nested.parent.mkdir(parents=True, exist_ok=True)
+            nested.write_text("created content\n", encoding="utf-8")
+
+            sessions_dir = wt.path / ".sessions"
+            sessions_dir.mkdir(exist_ok=True)
+            (sessions_dir / "ignored.json").write_text('{"skip": true}', encoding="utf-8")
+
+            patch = wt.diff()
+            self.assertIn("updated by subagent", patch)
+            self.assertIn("sub/created.txt", patch)
+            self.assertNotIn(".sessions/ignored.json", patch)
+            self.assertEqual(_git(wt.path, "diff", "--cached").stdout, "")
+
+            apply_res = wt.apply_to_parent()
+            self.assertTrue(apply_res.ok)
+            self.assertIn("updated by subagent", apply_res.patch)
+
+        self.assertEqual((repo / "tracked.txt").read_text(encoding="utf-8"), "updated by subagent\n")
+        self.assertEqual((repo / "sub" / "created.txt").read_text(encoding="utf-8"), "created content\n")
+        self.assertFalse((repo / ".sessions" / "ignored.json").exists())
+        self.assertEqual(_count_worktrees(repo), 1)
+
+    def test_apply_to_parent_conflict_fails_safely_without_corrupting_parent(self) -> None:
+        repo = self.root / "conflict_repo"
+        _init_git_repo(repo)
+
+        with SubagentWorktree(root_dir=repo) as wt:
+            assert wt.path is not None
+            (wt.path / "tracked.txt").write_text("edit from worktree\n", encoding="utf-8")
+            (repo / "tracked.txt").write_text("conflicting edit in parent\n", encoding="utf-8")
+
+            result = wt.apply_to_parent()
+            self.assertFalse(result.ok)
+            self.assertIn("edit from worktree", result.patch)
+            self.assertEqual((repo / "tracked.txt").read_text(encoding="utf-8"), "conflicting edit in parent\n")
+
+        self.assertEqual(_count_worktrees(repo), 1)
+
+    def test_cleanup_idempotent_on_exception_and_async_cancellation(self) -> None:
+        repo = self.root / "cleanup_repo"
+        _init_git_repo(repo)
+
+        wt_err = SubagentWorktree(root_dir=repo)
+        with self.assertRaises(RuntimeError):
+            with wt_err:
+                assert wt_err.path is not None
+                (wt_err.path / "tracked.txt").write_text("doomed edit\n", encoding="utf-8")
+                raise RuntimeError("boom")
+
+        assert wt_err.path is not None
+        self.assertFalse(wt_err.is_active)
+        self.assertFalse(wt_err.path.exists())
+        self.assertEqual(_count_worktrees(repo), 1)
+
+        wt_err.cleanup()
+        self.assertEqual(_count_worktrees(repo), 1)
+        self.assertEqual((repo / "tracked.txt").read_text(encoding="utf-8"), "initial content\n")
+
+        wt_async = SubagentWorktree(root_dir=repo)
+
+        async def run_and_cancel() -> None:
+            entered = asyncio.Event()
+
+            async def worker() -> None:
+                async with wt_async:
+                    assert wt_async.path is not None
+                    (wt_async.path / "tracked.txt").write_text("async edit\n", encoding="utf-8")
+                    entered.set()
+                    await asyncio.sleep(10)
+
+            task = asyncio.create_task(worker())
+            await entered.wait()
+            task.cancel()
+            await task
+
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(run_and_cancel())
+
+        assert wt_async.path is not None
+        self.assertFalse(wt_async.is_active)
+        self.assertFalse(wt_async.path.exists())
+        self.assertEqual(_count_worktrees(repo), 1)
+
+    def test_non_git_dir_and_unborn_head_raise_worktree_unavailable_safely(self) -> None:
+        non_git = self.root / "plain_dir"
+        non_git.mkdir()
+        (non_git / "note.txt").write_text("keep untouched", encoding="utf-8")
+
+        wt_non_git = SubagentWorktree(root_dir=non_git)
+        with self.assertRaises(WorktreeUnavailableError):
+            wt_non_git.create()
+        wt_non_git.cleanup()
+        self.assertEqual((non_git / "note.txt").read_text(encoding="utf-8"), "keep untouched")
+
+        unborn = self.root / "unborn_repo"
+        _init_git_repo(unborn, commit_initial=False)
+        (unborn / "draft.txt").write_text("draft content", encoding="utf-8")
+
+        wt_unborn = SubagentWorktree(root_dir=unborn)
+        with self.assertRaises(WorktreeUnavailableError):
+            wt_unborn.create()
+        wt_unborn.cleanup()
+        self.assertEqual((unborn / "draft.txt").read_text(encoding="utf-8"), "draft content")
 
 
 if __name__ == "__main__":
