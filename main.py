@@ -70,6 +70,7 @@ __all__ = [
     "TerminalStreamRenderer",
     "build_guardrails_config",
     "cli",
+    "create_approval_prompt",
     "format_approval_prompt",
     "generate_session_id",
     "list_saved_sessions",
@@ -144,27 +145,57 @@ def _format_tool_event_args(tool_name: str, args: dict[str, Any], max_preview: i
 class TerminalStreamRenderer:
     """Renderiza eventos de Agent.run_stream em tempo real no terminal."""
 
-    def __init__(self, stream: TextIO | None = None, max_preview: int = 80) -> None:
+    def __init__(
+        self,
+        stream: TextIO | None = None,
+        max_preview: int = 80,
+        *,
+        show_agent_name: bool = False,
+    ) -> None:
         self._stream: TextIO = stream if stream is not None else sys.stdout
         self._max_preview = max_preview
+        self._show_agent_name = show_agent_name
         self._in_text_block = False
         self._has_rendered_prefix = False
+        self._seen_agents: set[str] = set()
+        self._current_agent: str | None = None
         self.final_text = ""
 
     def _write(self, text: str) -> None:
         self._stream.write(text)
         self._stream.flush()
 
+    def _use_agent_prefix(self) -> bool:
+        return self._show_agent_name or len(self._seen_agents) > 1
+
+    def _agent_tag(self, agent_name: str | None) -> str:
+        return f"[{agent_name}]" if agent_name else "[Agente]"
+
     def handle(self, event: AgentEvent) -> None:
         event_type_cls = _attr("EventType")
+        if event.agent_name:
+            self._seen_agents.add(event.agent_name)
+        multi_agent = self._use_agent_prefix()
+
         if event.type is event_type_cls.TOKEN:
             if not event.text:
                 return
-            if not self._in_text_block:
+            if multi_agent:
+                if not self._in_text_block or self._current_agent != event.agent_name:
+                    if self._in_text_block:
+                        self._write("\n")
+                    self._write(f"\n{self._agent_tag(event.agent_name)}: ")
+                    self._has_rendered_prefix = True
+                    self._in_text_block = True
+                    self._current_agent = event.agent_name
+            elif not self._in_text_block:
                 prefix = "\nAgente: " if not self._has_rendered_prefix else "\n"
                 self._write(prefix)
                 self._has_rendered_prefix = True
                 self._in_text_block = True
+                self._current_agent = event.agent_name
+            else:
+                self._current_agent = event.agent_name
             self._write(event.text)
             return
 
@@ -172,6 +203,7 @@ class TerminalStreamRenderer:
             if self._in_text_block:
                 self._write("\n")
                 self._in_text_block = False
+            self._current_agent = event.agent_name
             tool_name = event.tool_name or "ferramenta"
             summary = _format_tool_event_args(
                 tool_name,
@@ -179,15 +211,22 @@ class TerminalStreamRenderer:
                 max_preview=self._max_preview,
             )
             detail = f" ({summary})" if summary else ""
-            self._write(f"\n[Executando ferramenta]: {tool_name}{detail}\n")
+            if multi_agent:
+                self._write(f"\n{self._agent_tag(event.agent_name)} [Executando ferramenta]: {tool_name}{detail}\n")
+            else:
+                self._write(f"\n[Executando ferramenta]: {tool_name}{detail}\n")
             return
 
         if event.type is event_type_cls.TOOL_END:
+            self._current_agent = event.agent_name
             tool_name = event.tool_name or "ferramenta"
             raw_lines = (event.tool_output or "").splitlines()
             first_line = raw_lines[0] if raw_lines else ""
             preview = _format_preview(first_line, self._max_preview) if first_line else "ok"
-            self._write(f"[Ferramenta concluída]: {tool_name} -> {preview}\n")
+            if multi_agent:
+                self._write(f"{self._agent_tag(event.agent_name)} [Ferramenta concluída]: {tool_name} -> {preview}\n")
+            else:
+                self._write(f"[Ferramenta concluída]: {tool_name} -> {preview}\n")
             return
 
         if event.type is event_type_cls.FINAL:
@@ -196,8 +235,12 @@ class TerminalStreamRenderer:
                 self._write("\n")
                 self._in_text_block = False
             elif not self._has_rendered_prefix and event.text:
-                self._write(f"\nAgente: {event.text}\n")
+                if multi_agent:
+                    self._write(f"\n{self._agent_tag(event.agent_name)}: {event.text}\n")
+                else:
+                    self._write(f"\nAgente: {event.text}\n")
                 self._has_rendered_prefix = True
+            self._current_agent = event.agent_name
 
     def finish_on_interrupt(self) -> None:
         """Fecha linha aberta se o streaming for interrompido antes do evento FINAL."""
@@ -239,22 +282,42 @@ def parse_approval_response(raw: str) -> ApprovalDecision | None:
     return decision_cls(action=action_cls(action_value))
 
 
-async def _prompt_tool_approval(tool_name: str, args: dict[str, Any]) -> ApprovalDecision:
-    """Solicita confirmação humana no terminal sem bloquear o event loop."""
+def create_approval_prompt(
+    lock: Any | None = None,
+    agent_name: str | None = None,
+) -> Any:
+    """Cria callback HitL serializado por `asyncio.Lock` com atribuição opcional de subagente."""
     import asyncio
 
-    prompt = format_approval_prompt(tool_name, args)
-    while True:
-        try:
-            raw = await asyncio.to_thread(input, f"\n[Aprovação] {prompt}")
-        except EOFError:
-            print("\n[Aprovação]: entrada encerrada (EOF); ação recusada.")
-            return _attr("ApprovalDecision")(_attr("ApprovalAction").REJECT)
+    active_lock = lock if lock is not None else asyncio.Lock()
 
-        decision = parse_approval_response(raw)
-        if decision is not None:
-            return decision
-        print("Resposta inválida. Digite 's' (sim), 'n' (não) ou 'a' (aprovar todas na sessão).")
+    async def _prompt(tool_name: str, args: dict[str, Any]) -> ApprovalDecision:
+        header = f"[Aprovação][{agent_name}]" if agent_name else "[Aprovação]"
+        prompt = format_approval_prompt(tool_name, args)
+        async with active_lock:
+            while True:
+                try:
+                    raw = await asyncio.to_thread(input, f"\n{header} {prompt}")
+                except EOFError:
+                    print(f"\n{header}: entrada encerrada (EOF); ação recusada.")
+                    return _attr("ApprovalDecision")(_attr("ApprovalAction").REJECT)
+
+                decision = parse_approval_response(raw)
+                if decision is not None:
+                    return decision
+                print("Resposta inválida. Digite 's' (sim), 'n' (não) ou 'a' (aprovar todas na sessão).")
+
+    _prompt.for_agent = lambda child_name: create_approval_prompt(  # type: ignore[attr-defined]
+        lock=active_lock,
+        agent_name=child_name,
+    )
+    _prompt.lock = active_lock  # type: ignore[attr-defined]
+    return _prompt
+
+
+async def _prompt_tool_approval(tool_name: str, args: dict[str, Any]) -> ApprovalDecision:
+    """Solicita confirmação humana no terminal sem bloquear o event loop."""
+    return await create_approval_prompt()(tool_name, args)
 
 
 def _format_provider_error(exc: Exception) -> str:
@@ -557,6 +620,7 @@ async def terminal_chat(
         f"Mantenha o contexto das mensagens anteriores.\nWorkspace ativo: {active_work_dir}"
     )
     instructions = f"{base_instructions}\n\n{discovered_ctx}" if discovered_ctx else base_instructions
+    approval_lock = asyncio.Lock()
     agent = _attr("Agent")(
         name="SWE-Agent",
         model=provider,
@@ -567,7 +631,7 @@ async def terminal_chat(
         checkpointing=checkpointing,
         workspace_dir=active_work_dir,
         auto_approve=auto_approve,
-        approval_callback=_prompt_tool_approval,
+        approval_callback=create_approval_prompt(lock=approval_lock),
     )
 
     if not checkpointing:
