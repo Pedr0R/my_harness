@@ -16,6 +16,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "FallbackProvider": ("providers.fallback", "FallbackProvider"),
     "GeminiProvider": ("providers.gemini", "GeminiProvider"),
     "OpenAICompatibleProvider": ("providers.openai_compat", "OpenAICompatibleProvider"),
+    "ReplayDivergenceError": ("providers.replay", "ReplayDivergenceError"),
+    "ReplayProvider": ("providers.replay", "ReplayProvider"),
     "get_provider": ("providers.factory", "get_provider"),
 }
 
@@ -45,5 +47,7 @@ __all__ = [
     "GeminiProvider",
     "OpenAICompatibleProvider",
     "FallbackProvider",
+    "ReplayDivergenceError",
+    "ReplayProvider",
     "get_provider",
 ]
