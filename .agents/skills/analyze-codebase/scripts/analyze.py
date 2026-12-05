@@ -70,7 +70,7 @@ def check_providers_contract(repo_root: Path) -> dict[str, any]:
 
         classes_found = {}
         for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
+            if isinstance(node, ast.ClassDef) and node.name.endswith("Provider"):
                 methods = {
                     item.name
                     for item in node.body
