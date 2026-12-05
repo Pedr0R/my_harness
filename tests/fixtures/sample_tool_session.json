@@ -1,0 +1,65 @@
+{
+  "session_id": "sample_tool_session",
+  "started_at": "2026-12-01T10:00:00",
+  "updated_at": "2026-12-01T10:00:05",
+  "n_turns": 3,
+  "cost": 0.0003,
+  "messages": [
+    {
+      "role": "system",
+      "content": "Você é um agente de teste offline."
+    },
+    {
+      "role": "user",
+      "content": "Crie notes.txt e confirme o conteúdo."
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_write_1",
+          "name": "write_file",
+          "args": {
+            "path": "notes.txt",
+            "content": "offline replay ok\n"
+          }
+        }
+      ],
+      "cost": 0.0001
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_write_1",
+      "name": "write_file",
+      "content": "escreveu 18 bytes"
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_read_1",
+          "name": "read_file",
+          "args": {
+            "path": "notes.txt"
+          }
+        }
+      ],
+      "cost": 0.0001
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_read_1",
+      "name": "read_file",
+      "content": "   1: offline replay ok"
+    },
+    {
+      "role": "assistant",
+      "content": "Arquivo notes.txt criado e validado.",
+      "tool_calls": [],
+      "cost": 0.0001
+    }
+  ],
+  "history": []
+}
