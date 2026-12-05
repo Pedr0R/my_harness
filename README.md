@@ -1,6 +1,9 @@
 # My Harness
 
 Um harness leve e modular para agentes autônomos de software (SWE Agents) em Python.
+
+![Identidade visual do myhns no terminal](docs/assets/myhns-terminal-ui.png)
+
 ---
 
 - **Provedores Desacoplados**: Troca simples entre **Google Gemini**, **Grok (xAI)**, **OpenAI**, **DeepSeek** e **Ollama**.
@@ -31,6 +34,7 @@ my_harness/
 ├── .env                # Chaves de API e configurações de ambiente
 ├── .sessions/          # Histórico persistido de sessões em JSON (ignorado no Git)
 ├── main.py             # Chat interativo e entrypoint CLI
+├── ui.py               # Identidade visual do terminal em stdlib (temas, card e tool rail)
 ├── agent.py            # Loop de execução, compactação e limites do agente
 ├── session.py          # Persistência e validação de sessões em .sessions/
 ├── workspace.py        # Checkpoint/rollback via Git e política neutra de caminhos sensíveis
@@ -133,7 +137,11 @@ python main.py --disable-guardrail all
 python main.py --no-checkpoint
 python main.py --auto-approve
 python main.py --no-stream
+python main.py --theme light
+python main.py --plain
 ```
+
+Em terminais interativos (TTY), o tema padrão é `dark` (lilás pastel) e a preferência selecionada via `/theme` fica salva em `~/.myhns/config.json`. Para desativar cores ANSI e molduras Unicode, use `--plain` (`--no-color`) ou defina `NO_COLOR=1`.
 
 Também é possível controlar cada guardrail via variáveis de ambiente (`GUARDRAIL_PATH_SANDBOXING`, `GUARDRAIL_COMMAND_SAFETY`, `GUARDRAIL_SECRETS_REDACTION`, `GUARDRAIL_LOOP_DETECTION`) com `true`/`false`.
 
@@ -163,6 +171,7 @@ O workflow de CI no GitHub Actions (`.github/workflows/ci.yml`) executa automati
 - `/resume [session_id|last]`: Retoma a última sessão salva (padrão `last`) ou uma sessão específica pelo ID.
 - `/undo` (ou `/rollback`): Desfaz as alterações de arquivos realizadas pelo último turno concluído usando o checkpoint mais recente.
 - `/auto-approve [on|off]`: Ativa, desativa ou alterna a aprovação automática de chamadas de ferramentas na sessão atual.
+- `/theme [dark|light|colorblind|ansi|plain]`: Lista os temas disponíveis ou altera o tema visual do terminal, salvando a preferência em `~/.myhns/config.json`.
 
 ---
 
