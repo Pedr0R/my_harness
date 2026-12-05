@@ -1,6 +1,9 @@
 # My Harness
 
 Um harness leve e modular para agentes autônomos de software (SWE Agents) em Python.
+
+![Identidade visual do myhns no terminal](docs/assets/myhns-terminal-ui.png)
+
 ---
 
 - **Provedores Desacoplados**: Troca simples entre **Google Gemini**, **Grok (xAI)**, **OpenAI**, **DeepSeek** e **Ollama**.
