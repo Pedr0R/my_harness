@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.util
 import pathlib
 import re
 import sys
@@ -93,6 +94,8 @@ GUARDRAIL_CHOICES = (
 
 EXIT_COMMANDS = frozenset({"exit", "sair", "quit", "q"})
 
+_THEME_CHOICES = ("dark", "light", "colorblind", "ansi", "plain")
+
 _APPROVAL_RESPONSE_MAP: dict[str, str] = {
     "": "reject",
     "n": "reject",
@@ -143,7 +146,11 @@ def _format_tool_event_args(tool_name: str, args: dict[str, Any], max_preview: i
 
 
 class TerminalStreamRenderer:
-    """Renderiza eventos de Agent.run_stream em tempo real no terminal."""
+    """Renderiza eventos de Agent.run_stream em tempo real no terminal.
+
+    Com ``ui`` rico (TTY) usa a identidade visual do myhns; caso contrário mantém
+    a saída textual legada, sem ANSI.
+    """
 
     def __init__(
         self,
@@ -151,6 +158,8 @@ class TerminalStreamRenderer:
         max_preview: int = 80,
         *,
         show_agent_name: bool = False,
+        ui: Any = None,
+        spinner: Any = None,
     ) -> None:
         self._stream: TextIO = stream if stream is not None else sys.stdout
         self._max_preview = max_preview
@@ -159,6 +168,8 @@ class TerminalStreamRenderer:
         self._has_rendered_prefix = False
         self._seen_agents: set[str] = set()
         self._current_agent: str | None = None
+        self._ui = ui if ui is not None and ui.rich else None
+        self._spinner = spinner
         self.final_text = ""
 
     def _write(self, text: str) -> None:
@@ -171,7 +182,69 @@ class TerminalStreamRenderer:
     def _agent_tag(self, agent_name: str | None) -> str:
         return f"[{agent_name}]" if agent_name else "[Agente]"
 
+    def _stop_spinner(self) -> None:
+        if self._spinner is not None:
+            self._spinner.stop()
+
+    def _handle_rich(self, event: AgentEvent) -> None:
+        ui = self._ui
+        event_type_cls = _attr("EventType")
+        self._stop_spinner()
+        if event.agent_name:
+            self._seen_agents.add(event.agent_name)
+        agent_name = event.agent_name if self._use_agent_prefix() else None
+
+        if event.type is event_type_cls.TOKEN:
+            if not event.text:
+                return
+            if not self._in_text_block or (agent_name and self._current_agent != event.agent_name):
+                if self._in_text_block:
+                    self._write("\n")
+                if self._has_rendered_prefix and self._current_agent == event.agent_name:
+                    self._write("\n  ")
+                else:
+                    self._write(f"\n{ui.response_header(agent_name)}\n  ")
+                self._has_rendered_prefix = True
+                self._in_text_block = True
+                self._current_agent = event.agent_name
+            self._write(event.text.replace("\n", "\n  "))
+            return
+
+        if event.type is event_type_cls.TOOL_START:
+            if self._in_text_block:
+                self._write("\n")
+                self._in_text_block = False
+            self._current_agent = event.agent_name
+            tool_name = event.tool_name or "ferramenta"
+            summary = _format_tool_event_args(tool_name, event.tool_args or {}, max_preview=self._max_preview)
+            self._write(f"\n{ui.render_tool_start(tool_name, summary, agent_name)}\n")
+            return
+
+        if event.type is event_type_cls.TOOL_END:
+            self._current_agent = event.agent_name
+            tool_name = event.tool_name or "ferramenta"
+            raw_lines = (event.tool_output or "").splitlines()
+            first_line = raw_lines[0] if raw_lines else ""
+            preview = _format_preview(first_line, self._max_preview) if first_line else "ok"
+            failed = first_line.lower().startswith(("erro", "error", "[erro"))
+            self._write(f"{ui.render_tool_end(tool_name, preview, failed, agent_name)}\n")
+            return
+
+        if event.type is event_type_cls.FINAL:
+            self.final_text = event.text
+            if self._in_text_block:
+                self._write("\n")
+                self._in_text_block = False
+            elif not self._has_rendered_prefix and event.text:
+                body = event.text.replace("\n", "\n  ")
+                self._write(f"\n{ui.response_header(agent_name)}\n  {body}\n")
+                self._has_rendered_prefix = True
+            self._current_agent = event.agent_name
+
     def handle(self, event: AgentEvent) -> None:
+        if self._ui is not None:
+            self._handle_rich(event)
+            return
         event_type_cls = _attr("EventType")
         if event.agent_name:
             self._seen_agents.add(event.agent_name)
@@ -285,6 +358,8 @@ def parse_approval_response(raw: str) -> ApprovalDecision | None:
 def create_approval_prompt(
     lock: Any | None = None,
     agent_name: str | None = None,
+    ui: Any = None,
+    spinner: Any = None,
 ) -> Any:
     """Cria callback HitL serializado por `asyncio.Lock` com atribuição opcional de subagente."""
     import asyncio
@@ -292,12 +367,21 @@ def create_approval_prompt(
     active_lock = lock if lock is not None else asyncio.Lock()
 
     async def _prompt(tool_name: str, args: dict[str, Any]) -> ApprovalDecision:
+        rich = ui is not None and ui.rich
         header = f"[Aprovação][{agent_name}]" if agent_name else "[Aprovação]"
-        prompt = format_approval_prompt(tool_name, args)
         async with active_lock:
+            if rich:
+                if spinner is not None:
+                    spinner.stop()
+                ui.write("\n" + ui.render_approval_card(tool_name, args))
+                who = f" {ui.paint(f'[{agent_name}]', 'brand_deep')}" if agent_name else ""
+                input_prompt = f"  {ui.paint('Confirmar', 'warning', bold=True)}{who} [s/n/a]: "
+            else:
+                prompt = format_approval_prompt(tool_name, args)
+                input_prompt = f"\n{header} {prompt}"
             while True:
                 try:
-                    raw = await asyncio.to_thread(input, f"\n{header} {prompt}")
+                    raw = await asyncio.to_thread(input, input_prompt)
                 except EOFError:
                     print(f"\n{header}: entrada encerrada (EOF); ação recusada.")
                     return _attr("ApprovalDecision")(_attr("ApprovalAction").REJECT)
@@ -310,14 +394,16 @@ def create_approval_prompt(
     _prompt.for_agent = lambda child_name: create_approval_prompt(  # type: ignore[attr-defined]
         lock=active_lock,
         agent_name=child_name,
+        ui=ui,
+        spinner=spinner,
     )
     _prompt.lock = active_lock  # type: ignore[attr-defined]
     return _prompt
 
 
-async def _prompt_tool_approval(tool_name: str, args: dict[str, Any]) -> ApprovalDecision:
+async def _prompt_tool_approval(tool_name: str, args: dict[str, Any], ui: Any = None) -> ApprovalDecision:
     """Solicita confirmação humana no terminal sem bloquear o event loop."""
-    return await create_approval_prompt()(tool_name, args)
+    return await create_approval_prompt(ui=ui)(tool_name, args)
 
 
 def _format_provider_error(exc: Exception) -> str:
@@ -477,6 +563,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Desabilita streaming em tempo real e exibe a resposta apenas ao concluir o turno.",
     )
+    parser.add_argument(
+        "--theme",
+        choices=_THEME_CHOICES,
+        default=None,
+        help="Tema visual do terminal (padrão: preferência salva em ~/.myhns/config.json ou 'dark').",
+    )
+    parser.add_argument(
+        "--plain",
+        "--no-color",
+        dest="plain",
+        action="store_true",
+        default=False,
+        help="Força saída em texto puro, sem cores ANSI nem molduras Unicode (equivale a NO_COLOR=1).",
+    )
     return parser.parse_args(argv)
 
 
@@ -487,7 +587,11 @@ def _print_banner(
     *,
     workspace_dir: pathlib.Path | None = None,
     checkpoint_status: str | None = None,
+    ui: Any = None,
 ) -> None:
+    if ui is not None and ui.rich:
+        _print_rich_banner(resumed, session_data, agent, workspace_dir, checkpoint_status, ui)
+        return
     print("=" * 60)
     print("🤖 Chat Interativo com SWE-Agent")
     if workspace_dir is not None:
@@ -513,8 +617,58 @@ def _print_banner(
     print("=" * 60 + "\n")
 
 
-def _print_saved_sessions(sessions_path: pathlib.Path) -> None:
+def _print_rich_banner(
+    resumed: bool,
+    session_data: dict[str, Any],
+    agent: Agent,
+    workspace_dir: pathlib.Path | None,
+    checkpoint_status: str | None,
+    ui: Any,
+) -> None:
+    dot = ui.glyphs["dot"]
+    sep = ui.glyphs["sep"]
+    value_w = max(20, ui.width - 22)
+    info: list[tuple[str, str]] = []
+    if workspace_dir is not None:
+        info.append(("Workspace", ui.shorten(str(workspace_dir), value_w)))
+    info.append(("Provedor", _format_provider_label(agent.model)))
+    if checkpoint_status is not None:
+        active = checkpoint_status == "ativo"
+        label = f"{dot} {checkpoint_status}" if active else f"{ui.glyphs['warn']} {checkpoint_status}"
+        info.append(("Checkpoint", label))
+    guardrails = list(getattr(agent, "guardrails", None) or [])
+    approval = "HitL auto" if agent.auto_approve else "HitL manual"
+    info.append(("Guardrails", f"{dot} {len(guardrails)} ativos {sep} {approval}"))
+    info.append(("Sessão", str(session_data["session_id"])))
+    notes: list[str] = []
+    if agent.auto_approve:
+        notes.append(f"{ui.glyphs['warn']} Modo auto-approve ativo: ferramentas serão aprovadas automaticamente.")
+    if resumed:
+        interactions = len(session_data["history"]) // 2
+        notes.append(f"Sessão retomada: {interactions} interações, {agent.n_turns} turnos internos")
+    hint = f" {sep} ".join(["/sessions", "/load", "/resume", "/undo", "/auto-approve", "/theme", "memory", "exit"])
+    ui.write(ui.render_banner(_get_package_version(), info, hint, notes=notes) + "\n")
+
+
+def _print_saved_sessions(sessions_path: pathlib.Path, ui: Any = None) -> None:
     saved = list_saved_sessions(sessions_path)
+    if ui is not None and ui.rich:
+        rows: list[str] = []
+        if not saved:
+            rows.append(ui.paint(f"Nenhuma sessão encontrada em {sessions_path}.", "muted"))
+        for entry in saved:
+            if entry["valid"]:
+                rows.append(
+                    f"{ui.paint(entry['session_id'], 'brand')}  "
+                    + ui.paint(
+                        f"{entry['interactions']} interações · {entry['n_turns']} turnos · {entry['updated_at']}",
+                        "muted",
+                    )
+                )
+            else:
+                rows.append(f"{entry['session_id']} " + ui.paint("[arquivo inválido/corrompido]", "error"))
+        ui.write("\n" + ui.panel("Sessões salvas", rows) + "\n")
+        return
     print("\n[Sessões Salvas]:")
     if not saved:
         print(f"  Nenhuma sessão encontrada em {sessions_path}.")
@@ -532,7 +686,21 @@ def _print_saved_sessions(sessions_path: pathlib.Path) -> None:
     print("-" * 60 + "\n")
 
 
-def _print_session_memory(session_data: dict[str, Any], agent: Agent) -> None:
+def _print_session_memory(session_data: dict[str, Any], agent: Agent, ui: Any = None) -> None:
+    if ui is not None and ui.rich:
+        rows = [
+            ui.kv_row("Sessão", str(session_data["session_id"]), 18),
+            ui.kv_row("Turnos", str(agent.n_turns), 18),
+            ui.kv_row("Custo est.", f"${agent.cost:.4f}", 18),
+            ui.kv_row("Mensagens", str(len(session_data["history"])), 18),
+        ]
+        for item in session_data["history"]:
+            speaker = item["speaker"].upper()
+            token = "accent" if speaker == "USER" else "brand"
+            text = _format_preview(item["text"], max(10, ui.width - 20))
+            rows.append(ui.paint(f"{speaker:<5} ", token) + ui.paint(text, "muted"))
+        ui.write("\n" + ui.panel("Memória da sessão", rows, token="brand") + "\n")
+        return
     print("\n[Memória da Sessão Atual]:")
     print(f"Sessão: {session_data['session_id']}")
     print(f"Total de turnos internos: {agent.n_turns}")
@@ -543,8 +711,11 @@ def _print_session_memory(session_data: dict[str, Any], agent: Agent) -> None:
     print("-" * 60 + "\n")
 
 
-def _handle_undo_command(agent: Agent) -> None:
+def _handle_undo_command(agent: Agent, ui: Any = None) -> None:
     result = agent.undo_last_turn()
+    if ui is not None and ui.rich:
+        ui.write("\n" + ui.status("ok" if result.ok else "warn", f"Rollback: {result.message}") + "\n")
+        return
     if result.ok:
         print(f"\n[Rollback]: {result.message}")
     else:
@@ -552,34 +723,93 @@ def _handle_undo_command(agent: Agent) -> None:
     print("-" * 60 + "\n")
 
 
-def _handle_auto_approve_command(raw_arg: str, agent: Agent) -> None:
+def _handle_auto_approve_command(raw_arg: str, agent: Agent, ui: Any = None) -> None:
     arg = raw_arg.strip().lower()
     if not arg:
         agent.auto_approve = not agent.auto_approve
     elif arg in _AUTO_APPROVE_VALUES:
         agent.auto_approve = _AUTO_APPROVE_VALUES[arg]
     else:
-        print("\n[Uso]: /auto-approve [on|off]\n")
+        if ui is not None and ui.rich:
+            ui.write("\n" + ui.status("warn", "Uso: /auto-approve [on|off]") + "\n")
+        else:
+            print("\n[Uso]: /auto-approve [on|off]\n")
         return
 
     status = "ATIVADO (aprovação automática)" if agent.auto_approve else "DESATIVADO (confirmação manual)"
+    if ui is not None and ui.rich:
+        ui.write("\n" + ui.status("warn" if agent.auto_approve else "ok", f"Auto-approve {status}") + "\n")
+        return
     print(f"\n[Auto-approve]: {status}")
     print("-" * 60 + "\n")
+
+
+def _load_ui_module() -> Any:
+    """Importa `ui` via importlib, com fallback para o arquivo irmão em instalações editáveis antigas."""
+    try:
+        return importlib.import_module("ui")
+    except ModuleNotFoundError:
+        ui_path = pathlib.Path(__file__).resolve().parent / "ui.py"
+        if not ui_path.is_file():
+            raise
+        spec = importlib.util.spec_from_file_location("ui", ui_path)
+        if spec is None or spec.loader is None:
+            raise
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["ui"] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop("ui", None)
+            raise
+        return module
+
+
+def _handle_theme_command(raw_arg: str, ui: Any, config_path: pathlib.Path | None = None) -> None:
+    """Consulta ou troca o tema em tempo real e persiste em ~/.myhns/config.json."""
+    ui_mod = _load_ui_module()
+    arg = raw_arg.strip().lower()
+    if not arg:
+        ui.write("\n" + ui.render_theme_preview(ui.theme.name) + "\n")
+        return
+    if arg not in ui_mod.THEMES:
+        ui.write("\n" + ui.status("warn", f"Tema inválido. Opções: {', '.join(ui_mod.THEME_NAMES)}") + "\n")
+        return
+    ui.set_theme(arg)
+    saved = ui_mod.save_theme_preference(arg, config_path)
+    suffix = "" if saved else " (não foi possível salvar a preferência)"
+    ui.write("\n" + ui.status("ok", f"Tema alterado para {arg}{suffix}") + "\n")
 
 
 def _handle_load_command(
     raw_target: str,
     sessions_path: pathlib.Path,
     agent: Agent,
+    ui: Any = None,
 ) -> tuple[dict[str, Any], pathlib.Path] | None:
+    rich = ui is not None and ui.rich
     if not raw_target:
-        print("\n[Uso]: /load <session_id|last> (digite '/sessions' para listar)\n")
+        if rich:
+            ui.write("\n" + ui.status("warn", "Uso: /load <session_id|last> (digite '/sessions' para listar)") + "\n")
+        else:
+            print("\n[Uso]: /load <session_id|last> (digite '/sessions' para listar)\n")
         return None
     try:
         validated_id, target_file = resolve_session_target(sessions_path, raw_target)
         loaded = agent.load_from_file(target_file)
         restored_data = _restore_session_data(loaded, fallback_id=validated_id)
         interactions = len(restored_data["history"]) // 2
+        if rich:
+            ui.write(
+                "\n"
+                + ui.status(
+                    "ok",
+                    f"Sessão carregada: {restored_data['session_id']} "
+                    f"({interactions} interações, {agent.n_turns} turnos, ${agent.cost:.4f})",
+                )
+                + "\n"
+            )
+            return restored_data, target_file
         print(
             f"\n[Sessão carregada]: {restored_data['session_id']} "
             f"(interações: {interactions}, turnos internos: {agent.n_turns}, "
@@ -588,7 +818,10 @@ def _handle_load_command(
         print("-" * 60 + "\n")
         return restored_data, target_file
     except (FileNotFoundError, ValueError) as exc:
-        print(f"\n[Erro ao carregar sessão]: {exc}\n")
+        if rich:
+            ui.write("\n" + ui.status("error", f"Erro ao carregar sessão: {exc}") + "\n")
+        else:
+            print(f"\n[Erro ao carregar sessão]: {exc}\n")
         return None
 
 
@@ -602,10 +835,16 @@ async def terminal_chat(
     auto_approve: bool = False,
     streaming: bool = True,
     workspace_dir: str | pathlib.Path | None = None,
+    theme: str | None = None,
+    plain: bool = False,
 ) -> dict[str, Any]:
     import asyncio
     import contextlib
     from datetime import datetime
+
+    ui_mod = _load_ui_module()
+    ui = ui_mod.build_ui(theme=theme, plain=plain)
+    spinner = ui_mod.Spinner(ui)
 
     active_work_dir = (
         pathlib.Path(workspace_dir).resolve()
@@ -632,7 +871,7 @@ async def terminal_chat(
         checkpointing=checkpointing,
         workspace_dir=active_work_dir,
         auto_approve=auto_approve,
-        approval_callback=create_approval_prompt(lock=approval_lock),
+        approval_callback=create_approval_prompt(lock=approval_lock, ui=ui, spinner=spinner),
     )
 
     if not checkpointing:
@@ -687,11 +926,15 @@ async def terminal_chat(
         agent,
         workspace_dir=active_work_dir,
         checkpoint_status=checkpoint_status,
+        ui=ui,
     )
 
     while True:
         try:
-            user_input = await asyncio.to_thread(input, "Você: ")
+            if ui.rich:
+                ui.write("\n" + ui.divider())
+            prompt_text = ui.format_prompt() if ui.rich else "Você: "
+            user_input = await asyncio.to_thread(input, prompt_text)
             user_input = user_input.strip()
         except (KeyboardInterrupt, EOFError):
             print("\nEncerrando sessão via interrupção...")
@@ -705,26 +948,29 @@ async def terminal_chat(
             print("\nEncerrando conversa...")
             break
         if lower_cmd == "/sessions":
-            _print_saved_sessions(sessions_path)
+            _print_saved_sessions(sessions_path, ui)
             continue
         if lower_cmd in ("/load", "/resume") or lower_cmd.startswith(("/load ", "/resume ")):
             if lower_cmd.startswith("/resume"):
                 raw_target = user_input[len("/resume") :].strip() or "last"
             else:
                 raw_target = user_input[len("/load") :].strip()
-            loaded_result = _handle_load_command(raw_target, sessions_path, agent)
+            loaded_result = _handle_load_command(raw_target, sessions_path, agent, ui)
             if loaded_result is not None:
                 session_data, current_file = loaded_result
                 persisted_file = current_file
             continue
         if lower_cmd in ("/undo", "/rollback"):
-            _handle_undo_command(agent)
+            _handle_undo_command(agent, ui)
             continue
         if lower_cmd == "/auto-approve" or lower_cmd.startswith("/auto-approve "):
-            _handle_auto_approve_command(user_input[len("/auto-approve") :].strip(), agent)
+            _handle_auto_approve_command(user_input[len("/auto-approve") :].strip(), agent, ui)
+            continue
+        if lower_cmd == "/theme" or lower_cmd.startswith("/theme "):
+            _handle_theme_command(user_input[len("/theme") :].strip(), ui)
             continue
         if lower_cmd == "memory":
-            _print_session_memory(session_data, agent)
+            _print_session_memory(session_data, agent, ui)
             continue
 
         prev_msg_count = len(agent.messages)
@@ -737,8 +983,11 @@ async def terminal_chat(
             }
         )
 
-        print("\n[Agente pensando...]")
-        renderer = TerminalStreamRenderer() if streaming else None
+        if ui.rich:
+            spinner.start()
+        else:
+            print("\n[Agente pensando...]")
+        renderer = TerminalStreamRenderer(ui=ui, spinner=spinner) if streaming else None
         try:
             if renderer is not None:
                 async with contextlib.aclosing(agent.run_stream(user_input)) as events:
@@ -748,12 +997,17 @@ async def terminal_chat(
             else:
                 response = await agent.run(user_input)
         except (_attr("AgentLimitError"), StopIteration) as exc:
+            spinner.stop()
             if renderer is not None:
                 renderer.finish_on_interrupt()
             persist_session()
-            print(f"\n[Limite atingido]: {exc}\n")
+            if ui.rich:
+                ui.write("\n" + ui.status("warn", f"Limite atingido: {exc}") + "\n")
+            else:
+                print(f"\n[Limite atingido]: {exc}\n")
             continue
         except KeyboardInterrupt:
+            spinner.stop()
             if renderer is not None:
                 renderer.finish_on_interrupt()
             if agent.n_turns == prev_turns:
@@ -761,12 +1015,18 @@ async def terminal_chat(
                 session_data["history"].pop()
             else:
                 persist_session()
+            if ui.rich:
+                ui.write("\n" + ui.status("warn", "Interrompido pelo usuário"))
+                if agent.last_rollback_message:
+                    ui.write(ui.status("info", f"Rollback automático: {agent.last_rollback_message}"))
+                continue
             print("\n[Interrompido pelo usuário]")
             if agent.last_rollback_message:
                 print(f"\n[Rollback automático]: {agent.last_rollback_message}")
             print("-" * 60)
             continue
         except Exception as exc:
+            spinner.stop()
             if renderer is not None:
                 renderer.finish_on_interrupt()
             if agent.n_turns == prev_turns:
@@ -774,11 +1034,18 @@ async def terminal_chat(
                 session_data["history"].pop()
             else:
                 persist_session()
+            if ui.rich:
+                ui.write("\n" + ui.status("error", _format_provider_error(exc)))
+                if agent.last_rollback_message:
+                    ui.write(ui.status("info", f"Rollback automático: {agent.last_rollback_message}"))
+                continue
             print(f"\n{_format_provider_error(exc)}")
             if agent.last_rollback_message:
                 print(f"\n[Rollback automático]: {agent.last_rollback_message}")
             print("-" * 60)
             continue
+        finally:
+            spinner.stop()
 
         session_data["history"].append(
             {
@@ -788,6 +1055,14 @@ async def terminal_chat(
             }
         )
         persist_session()
+
+        if ui.rich:
+            if renderer is None:
+                body = response.replace("\n", "\n  ")
+                ui.write(f"\n{ui.response_header()}\n  {body}")
+            turns = agent.n_turns - prev_turns
+            ui.write("\n" + ui.render_turn_footer(turns, agent.cost, checkpoint_ready=checkpointing))
+            continue
 
         if renderer is None:
             print(f"\nAgente: {response}\n")
@@ -800,6 +1075,21 @@ async def terminal_chat(
     if session_data["history"] or persisted_file is not None:
         persist_session()
     session_data["raw_agent_memory"] = agent.get_session_memory()
+
+    if ui.rich:
+        rows = [
+            ui.kv_row("Sessão", str(session_data["session_id"]), 10),
+            ui.kv_row(
+                "Resumo",
+                f"{session_data['total_interactions']} interações · {agent.n_turns} turnos internos "
+                f"· custo est. ${agent.cost:.4f}",
+                10,
+            ),
+        ]
+        if persisted_file is not None:
+            rows.append(ui.kv_row("Arquivo", ui.shorten(str(persisted_file), max(20, ui.width - 18)), 10))
+        ui.write("\n" + ui.panel("Sessão finalizada", rows))
+        return session_data
 
     print("\n" + "=" * 60)
     print(f"Sessão finalizada: {session_data['session_id']}")
@@ -858,6 +1148,8 @@ def cli(argv: list[str] | None = None) -> int:
                 auto_approve=cli_args.auto_approve,
                 streaming=cli_args.streaming,
                 workspace_dir=work_dir,
+                theme=cli_args.theme,
+                plain=cli_args.plain,
             )
         )
     except KeyboardInterrupt:
