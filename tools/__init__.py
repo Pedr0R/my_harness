@@ -9,11 +9,13 @@ from tools.common import IGNORED_DIRS, ToolHandler, ToolSpec, _truncate
 from tools.files import FILE_TOOL_SPECS, tool_read_file, tool_search_replace, tool_write_file
 from tools.search import SEARCH_TOOL_SPECS, tool_find_files, tool_grep, tool_list_dir
 from tools.shell import BASH_SPEC, tool_bash, tool_bash_async
+from tools.subagent import SPAWN_SUBAGENT_SPEC, tool_spawn_subagent
 
 ALL_TOOL_SPECS: tuple[ToolSpec, ...] = (
     BASH_SPEC,
     *FILE_TOOL_SPECS,
     *SEARCH_TOOL_SPECS,
+    SPAWN_SUBAGENT_SPEC,
 )
 
 TOOLS: dict[str, ToolHandler] = {spec.name: spec.handler for spec in ALL_TOOL_SPECS}
@@ -70,6 +72,7 @@ __all__ = [
     "DEFAULT_PATH_TOOLS",
     "FILE_TOOLS",
     "IGNORED_DIRS",
+    "SPAWN_SUBAGENT_SPEC",
     "TOOLS",
     "TOOL_SCHEMAS",
     "ToolHandler",
@@ -83,5 +86,6 @@ __all__ = [
     "tool_list_dir",
     "tool_read_file",
     "tool_search_replace",
+    "tool_spawn_subagent",
     "tool_write_file",
 ]

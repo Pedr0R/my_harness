@@ -1689,5 +1689,338 @@ class TestAgentWorkspaceIsolation(unittest.TestCase):
         self.assertEqual(custom_tools, ["pong"])
 
 
+class TestSubagentBudgetsAndSpawnTool(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name).resolve()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _init_git_repo(self, repo: pathlib.Path) -> None:
+        repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=repo, capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, capture_output=True, check=True)
+        (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo, capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, capture_output=True, check=True)
+
+    def test_cost_rollup_propagates_to_parent_on_success_failure_and_nested(self) -> None:
+        class FailingSecondTurnProvider:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> ModelResponse:
+                del messages, tools
+                self.calls += 1
+                if self.calls == 1:
+                    return ModelResponse(
+                        tool_calls=[ToolCall(id="c1", name="echo", args={})],
+                        cost=0.20,
+                    )
+                raise RuntimeError("mid-run failure")
+
+        root = Agent(
+            name="root",
+            model=FakeProvider([ModelResponse(content="root ok", cost=0.10)]),
+            max_cost=1.00,
+            max_depth=3,
+            tools={"echo": lambda: "ok"},
+            tool_schemas=[],
+        )
+
+        child = root.create_subagent(
+            "child",
+            model=FakeProvider([ModelResponse(content="child ok", cost=0.15)]),
+            tools={"echo": lambda: "ok"},
+            tool_schemas=[],
+        )
+        grandchild = child.create_subagent(
+            "grandchild",
+            model=FakeProvider([ModelResponse(content="grandchild ok", cost=0.05)]),
+            tools={"echo": lambda: "ok"},
+            tool_schemas=[],
+        )
+
+        asyncio.run(grandchild.run("leaf task"))
+        self.assertAlmostEqual(child.cost, 0.05)
+
+        asyncio.run(child.run("child task"))
+        self.assertAlmostEqual(root.cost, 0.20)
+
+        failing_child = root.create_subagent(
+            "failing-child",
+            model=FailingSecondTurnProvider(),
+            tools={"echo": lambda: "ok"},
+            tool_schemas=[],
+        )
+        with self.assertRaises(RuntimeError):
+            asyncio.run(failing_child.run("fail after first turn"))
+        self.assertAlmostEqual(root.cost, 0.40)
+
+    def test_max_depth_and_exhausted_budget_enforce_limits_safely(self) -> None:
+        root = Agent(
+            name="root",
+            model=FakeProvider([]),
+            max_cost=0.50,
+            max_depth=2,
+            tools={},
+            tool_schemas=[],
+        )
+        d1 = root.create_subagent("d1", tools={}, tool_schemas=[])
+        d2 = d1.create_subagent("d2", tools={}, tool_schemas=[])
+        self.assertEqual(d1.depth, 1)
+        self.assertEqual(d2.depth, 2)
+
+        with self.assertRaises(AgentLimitError):
+            d2.create_subagent("d3", tools={}, tool_schemas=[])
+
+        exhausted = Agent(name="broke", model=FakeProvider([]), cost=0.50, max_cost=0.50, tools={}, tool_schemas=[])
+        with self.assertRaises(AgentLimitError):
+            exhausted.create_subagent("blocked-child", tools={}, tool_schemas=[])
+
+        leaf_provider = FakeProvider(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="c_spawn",
+                            name="spawn_subagent",
+                            args={"task": "too deep", "name": "blocked"},
+                        )
+                    ]
+                ),
+                ModelResponse(content="handled limit"),
+            ]
+        )
+        deep_parent = Agent(name="deep", model=leaf_provider, depth=2, max_depth=2)
+        reply = asyncio.run(deep_parent.run("delegate"))
+        self.assertEqual(reply, "handled limit")
+        tool_msgs = [m["content"] for m in deep_parent.messages if m["role"] == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertIn("ERRO:", tool_msgs[0])
+        self.assertIn("max_depth", tool_msgs[0])
+
+    def test_run_stream_sets_agent_name_on_all_events(self) -> None:
+        class StreamProvider:
+            def __init__(self) -> None:
+                self.turn = 0
+
+            async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> ModelResponse:
+                del messages, tools
+                return ModelResponse(content="unused")
+
+            async def stream(
+                self,
+                messages: list[dict[str, Any]],
+                tools: list[dict[str, Any]],
+            ) -> AsyncIterator[StreamChunk]:
+                del messages, tools
+                self.turn += 1
+                if self.turn == 1:
+                    tc = ToolCall(id="c1", name="ping", args={})
+                    yield StreamChunk(text_delta="Check ")
+                    yield StreamChunk(response=ModelResponse(content="Check ", tool_calls=[tc], cost=0.01))
+                    return
+                yield StreamChunk(text_delta="Done")
+                yield StreamChunk(response=ModelResponse(content="Done", cost=0.01))
+
+        agent = Agent(
+            name="worker-42",
+            model=StreamProvider(),
+            tools={"ping": lambda: "pong"},
+            tool_schemas=[],
+        )
+
+        async def collect() -> list[AgentEvent]:
+            return [ev async for ev in agent.run_stream("run")]
+
+        events = asyncio.run(collect())
+        types_seen = [ev.type for ev in events]
+        self.assertEqual(
+            types_seen,
+            [
+                EventType.TOKEN,
+                EventType.TOOL_START,
+                EventType.TOOL_END,
+                EventType.TOKEN,
+                EventType.FINAL,
+            ],
+        )
+        self.assertTrue(all(ev.agent_name == "worker-42" for ev in events))
+
+    def test_spawn_subagent_shared_and_isolated_worktree_with_rebound_sandbox(self) -> None:
+        repo = self.root / "repo"
+        self._init_git_repo(repo)
+        outside = self.root / "outside.txt"
+        outside.write_text("SECRET", encoding="utf-8")
+
+        class OrchestratingProvider:
+            def __init__(self) -> None:
+                self.stages: dict[str, int] = {}
+
+            async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> ModelResponse:
+                del tools
+                system_text = str(messages[0].get("content", "")) if messages else ""
+                if "SUB_SHARED" in system_text:
+                    stage = self.stages.get("SUB_SHARED", 0) + 1
+                    self.stages["SUB_SHARED"] = stage
+                    if stage == 1:
+                        return ModelResponse(
+                            tool_calls=[
+                                ToolCall(
+                                    id="w_shared",
+                                    name="write_file",
+                                    args={"path": "shared_note.txt", "content": "shared out\n"},
+                                )
+                            ],
+                            cost=0.03,
+                        )
+                    return ModelResponse(content="shared finished", cost=0.02)
+
+                if "SUB_ISOLATED_KEEP" in system_text:
+                    stage = self.stages.get("SUB_ISOLATED_KEEP", 0) + 1
+                    self.stages["SUB_ISOLATED_KEEP"] = stage
+                    if stage == 1:
+                        return ModelResponse(
+                            tool_calls=[
+                                ToolCall(
+                                    id="w_iso_only",
+                                    name="write_file",
+                                    args={"path": "isolated_only.txt", "content": "discarded\n"},
+                                )
+                            ],
+                            cost=0.04,
+                        )
+                    return ModelResponse(content="isolated kept report", cost=0.01)
+
+                if "SUB_ISOLATED_APPLY" in system_text:
+                    stage = self.stages.get("SUB_ISOLATED_APPLY", 0) + 1
+                    self.stages["SUB_ISOLATED_APPLY"] = stage
+                    if stage == 1:
+                        return ModelResponse(
+                            tool_calls=[
+                                ToolCall(
+                                    id="w_escape",
+                                    name="write_file",
+                                    args={"path": "../outside.txt", "content": "hacked"},
+                                ),
+                                ToolCall(
+                                    id="w_apply",
+                                    name="write_file",
+                                    args={"path": "applied.txt", "content": "from isolated child\n"},
+                                ),
+                            ],
+                            cost=0.05,
+                        )
+                    return ModelResponse(content="isolated applied", cost=0.02)
+
+                return ModelResponse(content="fallback")
+
+        shared_model = OrchestratingProvider()
+        parent_model = FakeProvider(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="sp1",
+                            name="spawn_subagent",
+                            args={
+                                "name": "child-shared",
+                                "instructions": "SUB_SHARED",
+                                "task": "write shared note",
+                                "isolated": False,
+                            },
+                        ),
+                        ToolCall(
+                            id="sp2",
+                            name="spawn_subagent",
+                            args={
+                                "name": "child-iso-noapply",
+                                "instructions": "SUB_ISOLATED_KEEP",
+                                "task": "write isolated note",
+                                "isolated": True,
+                                "apply_changes": False,
+                            },
+                        ),
+                        ToolCall(
+                            id="sp3",
+                            name="spawn_subagent",
+                            args={
+                                "name": "child-iso-apply",
+                                "instructions": "SUB_ISOLATED_APPLY",
+                                "task": "write applied note",
+                                "isolated": True,
+                                "apply_changes": True,
+                            },
+                        ),
+                    ],
+                    cost=0.01,
+                ),
+                ModelResponse(content="all delegated ok", cost=0.01),
+            ]
+        )
+
+        # Router model delegates parent turns to parent_model and child turns to shared_model
+        class RouterProvider:
+            async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> ModelResponse:
+                system_text = str(messages[0].get("content", "")) if messages else ""
+                if system_text.startswith("SUB_"):
+                    return await shared_model.complete(messages, tools)
+                return await parent_model.complete(messages, tools)
+
+        parent = Agent(
+            name="orchestrator",
+            model=RouterProvider(),
+            instructions="ORCHESTRATOR",
+            guardrails=build_guardrails(GuardrailsConfig(root_dir=repo)),
+            workspace_dir=repo,
+            max_cost=2.0,
+            auto_approve=True,
+        )
+
+        final_reply = asyncio.run(parent.run("delegate 3 tasks"))
+        self.assertEqual(final_reply, "all delegated ok")
+        self.assertAlmostEqual(parent.cost, 0.01 + 0.05 + 0.05 + 0.07 + 0.01)
+        self.assertEqual((repo / "shared_note.txt").read_text(encoding="utf-8"), "shared out\n")
+        self.assertFalse((repo / "isolated_only.txt").exists())
+        self.assertEqual((repo / "applied.txt").read_text(encoding="utf-8"), "from isolated child\n")
+        self.assertEqual(outside.read_text(encoding="utf-8"), "SECRET")
+
+        wt_list = subprocess.run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertEqual(sum(1 for ln in wt_list.splitlines() if ln.startswith("worktree ")), 1)
+
+        non_git = self.root / "plain"
+        non_git.mkdir()
+        non_git_parent = Agent(
+            name="plain-orch",
+            model=FakeProvider(
+                [
+                    ModelResponse(
+                        tool_calls=[
+                            ToolCall(
+                                id="sp_ng",
+                                name="spawn_subagent",
+                                args={"task": "run iso", "isolated": True},
+                            )
+                        ]
+                    ),
+                    ModelResponse(content="recovered non-git"),
+                ]
+            ),
+            workspace_dir=non_git,
+        )
+        self.assertEqual(asyncio.run(non_git_parent.run("try iso")), "recovered non-git")
+        ng_tool_msgs = [m["content"] for m in non_git_parent.messages if m["role"] == "tool"]
+        self.assertTrue(ng_tool_msgs[0].startswith("ERRO:"))
+
+
 if __name__ == "__main__":
     unittest.main()

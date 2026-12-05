@@ -13,6 +13,7 @@ Um harness leve e modular para agentes autônomos de software (SWE Agents) em Py
   - `grep`: Busca de texto literal ou regex em arquivos e diretórios com filtro glob e limite de resultados.
   - `list_dir`: Listagem hierárquica de diretórios e arquivos com profundidade configurável (`max_depth`).
   - `find_files`: Busca recursiva de arquivos por padrão glob de nome ou caminho relativo.
+  - `spawn_subagent`: Delegação de tarefas para subagentes isolados com orçamento compartilhado e suporte opcional a `git worktree`.
 - **Chat Interativo no Terminal**: Conversação contínua com histórico e memória em array/dicionário.
 - **Streaming em Tempo Real**: Emissão progressiva de tokens e eventos de execução de ferramentas (`Agent.run_stream`), com suporte nativo em Gemini e APIs compatíveis via SSE, fallback para provedores sem streaming e flag `--no-stream`.
 - **Persistência de Sessões**: Salvamento automático após cada turno em `.sessions/<session_id>.json` e retomada via CLI (`--session`) ou comando `/load`.
@@ -159,6 +160,7 @@ O workflow de CI no GitHub Actions (`.github/workflows/ci.yml`) executa automati
 - `memory`: Exibe o histórico de mensagens gravado na memória da sessão atual.
 - `/sessions`: Lista as sessões salvas em `.sessions/`.
 - `/load <session_id|last>`: Carrega uma sessão existente (ou `last` para a mais recente) sem reiniciar o terminal.
+- `/resume [session_id|last]`: Retoma a última sessão salva (padrão `last`) ou uma sessão específica pelo ID.
 - `/undo` (ou `/rollback`): Desfaz as alterações de arquivos realizadas pelo último turno concluído usando o checkpoint mais recente.
 - `/auto-approve [on|off]`: Ativa, desativa ou alterna a aprovação automática de chamadas de ferramentas na sessão atual.
 

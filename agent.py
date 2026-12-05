@@ -11,14 +11,20 @@ from typing import Any, Awaitable, Callable
 
 from guardrails import (
     BaseGuardrail,
+    clone_guardrails,
     reset_guardrails,
     run_guardrail_checks,
     sanitize_with_guardrails,
 )
 from providers import ModelProvider, ModelResponse, get_provider, stream_or_complete
 from session import load_session_file, save_session_file
-from tools import APPROVAL_REQUIRED_TOOLS, TOOL_SCHEMAS, _truncate, build_tools
-from workspace import CheckpointResult, WorkspaceCheckpoint
+from tools import APPROVAL_REQUIRED_TOOLS, TOOL_SCHEMAS, _truncate, build_tools, tool_spawn_subagent
+from workspace import (
+    CheckpointResult,
+    SubagentWorktree,
+    WorkspaceCheckpoint,
+    WorktreeUnavailableError,
+)
 
 
 __all__ = [
@@ -60,6 +66,7 @@ class AgentEvent:
     tool_args: dict[str, Any] | None = None
     tool_output: str | None = None
     tool_call_id: str | None = None
+    agent_name: str | None = None
 
 
 class ApprovalAction(str, Enum):
@@ -149,12 +156,160 @@ class Agent:
     auto_approve: bool = True
     require_approval: set[str] = field(default_factory=lambda: set(APPROVAL_REQUIRED_TOOLS))
     approval_callback: ApprovalCallback | None = None
+    depth: int = 0
+    max_depth: int = 3
+    parent: Agent | None = field(default=None, repr=False)
     _checkpoints: list[WorkspaceCheckpoint] = field(default_factory=list, repr=False)
     last_rollback_message: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.tools is None:
             self.tools = build_tools(self.workspace_dir)
+        if self.tools.get("spawn_subagent") is tool_spawn_subagent:
+            self.tools = dict(self.tools)
+            self.tools["spawn_subagent"] = self._spawn_subagent_tool
+
+    def create_subagent(
+        self,
+        name: str,
+        *,
+        instructions: str | None = None,
+        workspace_dir: str | pathlib.Path | None = None,
+        max_turns: int | None = None,
+        max_cost: float | None = None,
+        model: ModelProvider | None = None,
+        checkpointing: bool = False,
+        auto_approve: bool | None = None,
+        approval_callback: ApprovalCallback | None = None,
+        tools: dict[str, Callable[..., Any]] | None = None,
+        tool_schemas: list[dict[str, Any]] | None = None,
+    ) -> Agent:
+        """Cria um subagente filho herdando orçamento restante, guardrails clonados e controle de profundidade."""
+        if self.depth >= self.max_depth:
+            raise AgentLimitError(
+                f"max_depth atingido ({self.max_depth}); delegação recusada para '{name}'."
+            )
+
+        remaining_cost = self.max_cost - self.cost
+        if remaining_cost <= 0:
+            raise AgentLimitError(
+                f"max_cost esgotado (${self.cost:.4f}/${self.max_cost:.2f}); delegação recusada para '{name}'."
+            )
+
+        child_max_cost = remaining_cost if max_cost is None else min(float(max_cost), remaining_cost)
+        if child_max_cost <= 0:
+            raise AgentLimitError(f"max_cost inválido para subagente '{name}' ({child_max_cost}).")
+
+        child_max_turns = self.max_turns if max_turns is None else int(max_turns)
+        if child_max_turns <= 0:
+            raise AgentLimitError(f"max_turns inválido para subagente '{name}' ({child_max_turns}).")
+
+        target_workspace = (
+            pathlib.Path(workspace_dir).resolve()
+            if workspace_dir is not None
+            else self.workspace_dir
+        )
+        child_guardrails = clone_guardrails(self.guardrails, root_dir=target_workspace)
+
+        if approval_callback is not None:
+            child_approval_cb: ApprovalCallback | None = approval_callback
+        else:
+            for_agent = getattr(self.approval_callback, "for_agent", None)
+            child_approval_cb = for_agent(name) if callable(for_agent) else self.approval_callback
+
+        child_tools = build_tools(target_workspace) if tools is None else dict(tools)
+        child_schemas = list(self.tool_schemas) if tool_schemas is None else list(tool_schemas)
+
+        return Agent(
+            name=name,
+            model=model if model is not None else self.model,
+            instructions=instructions,
+            max_turns=child_max_turns,
+            max_cost=child_max_cost,
+            compact_at_tokens=self.compact_at_tokens,
+            guardrails=child_guardrails,
+            tools=child_tools,
+            tool_schemas=child_schemas,
+            checkpointing=checkpointing,
+            workspace_dir=target_workspace,
+            auto_approve=self.auto_approve if auto_approve is None else auto_approve,
+            require_approval=set(self.require_approval),
+            approval_callback=child_approval_cb,
+            depth=self.depth + 1,
+            max_depth=self.max_depth,
+            parent=self,
+        )
+
+    async def _spawn_subagent_tool(
+        self,
+        task: str,
+        name: str = "subagent",
+        instructions: str | None = None,
+        isolated: bool = False,
+        apply_changes: bool = False,
+        max_turns: int = 15,
+        max_cost: float | None = None,
+    ) -> str:
+        """Executa a ferramenta nativa `spawn_subagent` vinculada a este Agent pai."""
+        if not isinstance(task, str) or not task.strip():
+            return "ERRO: parâmetro 'task' inválido ou vazio."
+
+        sub_name = (name or "subagent").strip() or "subagent"
+
+        if not isolated:
+            try:
+                child = self.create_subagent(
+                    sub_name,
+                    instructions=instructions,
+                    workspace_dir=self.workspace_dir,
+                    max_turns=max_turns,
+                    max_cost=max_cost,
+                    checkpointing=False,
+                )
+            except AgentLimitError as exc:
+                return f"ERRO: {exc}"
+
+            response_text = await child.run(task)
+            header = (
+                f"[subagent:{sub_name} depth={child.depth} turns={child.n_turns} "
+                f"cost=${child.cost:.4f} isolated=False]"
+            )
+            return f"{header}\n{response_text}" if response_text else header
+
+        try:
+            async with SubagentWorktree(root_dir=self.workspace_dir) as wt:
+                try:
+                    child = self.create_subagent(
+                        sub_name,
+                        instructions=instructions,
+                        workspace_dir=wt.path,
+                        max_turns=max_turns,
+                        max_cost=max_cost,
+                        checkpointing=False,
+                    )
+                except AgentLimitError as exc:
+                    return f"ERRO: {exc}"
+
+                response_text = await child.run(task)
+                patch = wt.diff()
+                lines = [
+                    f"[subagent:{sub_name} depth={child.depth} turns={child.n_turns} "
+                    f"cost=${child.cost:.4f} isolated=True]"
+                ]
+                if apply_changes:
+                    apply_res = wt.apply_to_parent()
+                    lines.append(f"apply_to_parent: ok={apply_res.ok} ({apply_res.message})")
+                elif patch.strip():
+                    patch_bytes = len(patch.encode("utf-8"))
+                    lines.append(
+                        f"patch_bytes={patch_bytes} (não aplicado; passe apply_changes=true para aplicar)"
+                    )
+                    lines.append(_truncate(patch, 4000))
+                if response_text:
+                    lines.append(response_text)
+                return "\n".join(lines)
+        except WorktreeUnavailableError as exc:
+            return f"ERRO: {exc}"
 
     def _record_checkpoint(self, checkpoint: WorkspaceCheckpoint) -> None:
         checkpoint.commit()
@@ -175,6 +330,18 @@ class Agent:
         if result.ok:
             self.last_rollback_message = result.message
         return result
+
+    def _record_turn_cost(self, turn_cost: float) -> None:
+        """Acumula custo do turno na instância e propaga em tempo real pela cadeia de ancestrais."""
+        if not turn_cost:
+            return
+        self.cost += turn_cost
+        seen = {id(self)}
+        ancestor = self.parent
+        while ancestor is not None and id(ancestor) not in seen:
+            seen.add(id(ancestor))
+            ancestor.cost += turn_cost
+            ancestor = ancestor.parent
 
     def _token_estimate(self) -> int:
         """Estima o volume de tokens acumulado no histórico de mensagens."""
@@ -336,7 +503,11 @@ class Agent:
                 async for chunk in stream_or_complete(self.model, self.messages, self.tool_schemas):
                     if chunk.text_delta:
                         fallback_text.append(chunk.text_delta)
-                        yield AgentEvent(type=EventType.TOKEN, text=chunk.text_delta)
+                        yield AgentEvent(
+                            type=EventType.TOKEN,
+                            text=chunk.text_delta,
+                            agent_name=self.name,
+                        )
                     if chunk.response is not None:
                         resp = chunk.response
 
@@ -344,7 +515,7 @@ class Agent:
                     resp = ModelResponse(content="".join(fallback_text))
 
                 self.n_turns += 1
-                self.cost += resp.get("cost", 0.0)
+                self._record_turn_cost(float(resp.get("cost", 0.0)))
 
                 msg_entry = resp.to_dict() if hasattr(resp, "to_dict") else dict(resp)
                 self.messages.append(msg_entry)
@@ -353,7 +524,11 @@ class Agent:
                 if not tool_calls:
                     if checkpoint is not None and checkpoint.is_active:
                         self._record_checkpoint(checkpoint)
-                    yield AgentEvent(type=EventType.FINAL, text=resp.get("content", ""))
+                    yield AgentEvent(
+                        type=EventType.FINAL,
+                        text=resp.get("content", ""),
+                        agent_name=self.name,
+                    )
                     return
 
                 for call in tool_calls:
@@ -367,6 +542,7 @@ class Agent:
                         tool_name=call_name,
                         tool_args=event_args,
                         tool_call_id=call_id,
+                        agent_name=self.name,
                     )
                     tool_output = await self._execute_tool_call(call_name, call_args)
                     self.messages.append(
@@ -382,6 +558,7 @@ class Agent:
                         tool_name=call_name,
                         tool_output=tool_output,
                         tool_call_id=call_id,
+                        agent_name=self.name,
                     )
         except BaseException as exc:
             if checkpoint is not None and checkpoint.is_active:
