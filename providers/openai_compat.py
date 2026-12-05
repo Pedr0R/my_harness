@@ -7,11 +7,8 @@ import os
 from typing import Any
 import urllib.parse
 import httpx
-from dotenv import load_dotenv
 
 from providers.base import ModelResponse, StreamChunk, ToolCall
-
-load_dotenv()
 
 
 def _is_loopback_url(url: str) -> bool:

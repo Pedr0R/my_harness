@@ -47,9 +47,50 @@ my_harness/
 
 ---
 
-## Configs
+## Instalação
 
-1. Crie um arquivo `.env` na raiz do projeto (já incluso no `.gitignore`):
+Pré-requisito: Python `>= 3.10`.
+
+Instale o pacote em modo editável uma única vez para registrar o comando global `myhns` (ou utilize `pipx install -e .` / `uv tool install -e .`):
+
+```bash
+# A partir da raiz do repositório
+cd /caminho/para/my_harness
+pip install -e .
+
+# Ou diretamente de qualquer diretório
+pip install -e /caminho/para/my_harness
+```
+
+### Windows (PATH e instalação em modo de usuário)
+
+Se o `pip` exibir `Defaulting to user installation because normal site-packages is not writeable`, o executável `myhns.exe` será instalado na pasta `Scripts` do usuário (`%APPDATA%\Python\Python3XX\Scripts`), que pode não estar no `PATH`.
+
+Para incluir essa pasta automaticamente no `PATH` do usuário, execute no PowerShell e reabra o terminal:
+
+```powershell
+$scriptsDir = python -c "import sysconfig; print(sysconfig.get_path('scripts', 'nt_user'))"
+$userPath = [string][Environment]::GetEnvironmentVariable("Path", "User")
+if ($userPath -notlike "*$scriptsDir*") {
+    $newPath = ($userPath.TrimEnd(';') + ";" + $scriptsDir).TrimStart(';')
+    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+}
+```
+
+Como alternativa, abra o terminal como Administrador e execute `pip install -e /caminho/para/my_harness` para gravar o executável na pasta global `Scripts` do Python.
+
+### Verificar instalação
+
+Em qualquer diretório do sistema, valide que o comando global está acessível:
+
+```bash
+myhns --version
+myhns --help
+```
+
+## Configuração de Credenciais
+
+Configure suas chaves de API em `~/.myhns/.env` (no Windows, `%USERPROFILE%\.myhns\.env`):
 
 ```env
 GEMINI_API_KEY=sua_chave_gemini_aqui
@@ -58,25 +99,28 @@ GEMINI_API_KEY=sua_chave_gemini_aqui
 # OPENAI_API_KEY=sua_chave_openai_aqui
 ```
 
-2. Instale as dependências:
-
-```bash
-pip install google-genai httpx python-dotenv
-```
+Em instalações editáveis (`pip install -e`), caso `~/.myhns/.env` não exista ou não defina alguma variável, o `myhns` faz fallback para o `.env` da raiz de `my_harness`. Arquivos `.env` presentes dentro de projetos externos onde você executa o `myhns` são ignorados de propósito.
 
 ---
 
-Execute o chat interativo no terminal:
+## Uso
+
+Execute o chat interativo em qualquer diretório pelo comando global `myhns` (ou `python main.py` na raiz do repositório):
 
 ```bash
-python main.py
+myhns
+myhns --version
+myhns -C /caminho/do/projeto
+myhns --env-file /caminho/custom.env
 ```
 
-Para retomar uma sessão salva anteriormente em `.sessions/` (ou usar `last` para a mais recente):
+Por padrão, as sessões do comando global são salvas fora do projeto alvo em `~/.myhns/sessions/<workspace>/` para não sujar o `git status`. Para usar um diretório específico, passe `--sessions-dir <caminho>` ou defina `MYHNS_SESSIONS_DIR`.
+
+Para retomar uma sessão salva anteriormente (ou usar `last` para a mais recente):
 
 ```bash
-python main.py --session session_20261119_220000
-python main.py --session last
+myhns --session session_20261119_220000
+myhns --session last
 ```
 
 Opcionalmente, você pode escolher o provedor/modelo, informar outro diretório de sessões com `--sessions-dir <caminho>` ou desabilitar guardrails específicos:

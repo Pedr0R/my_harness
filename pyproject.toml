@@ -1,3 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "my-harness"
+version = "0.1.0"
+description = "Harness leve e modular para agentes autônomos de software (SWE Agents) em Python."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "google-genai",
+    "httpx",
+    "python-dotenv",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[project.scripts]
+myhns = "main:cli"
+
+[tool.setuptools]
+py-modules = ["main", "agent", "session", "workspace"]
+packages = ["providers", "tools", "guardrails"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
@@ -5,7 +34,7 @@ pythonpath = ["."]
 [tool.ruff]
 target-version = "py310"
 line-length = 120
-exclude = [".agents", ".sessions", "-p"]
+exclude = [".agents", ".sessions", "-p", "build", "dist", "*.egg-info"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W"]
