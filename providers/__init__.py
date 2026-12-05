@@ -1,3 +1,8 @@
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
 from providers.base import (
     ModelProvider,
     ModelResponse,
@@ -6,10 +11,29 @@ from providers.base import (
     ToolCall,
     stream_or_complete,
 )
-from providers.fallback import FallbackProvider
-from providers.gemini import GeminiProvider
-from providers.openai_compat import OpenAICompatibleProvider
-from providers.factory import get_provider
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "FallbackProvider": ("providers.fallback", "FallbackProvider"),
+    "GeminiProvider": ("providers.gemini", "GeminiProvider"),
+    "OpenAICompatibleProvider": ("providers.openai_compat", "OpenAICompatibleProvider"),
+    "get_provider": ("providers.factory", "get_provider"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve adaptadores pesados e fábrica de provedores sob demanda."""
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    value = getattr(importlib.import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "ModelProvider",

@@ -5,9 +5,6 @@ from typing import Any
 from dotenv import load_dotenv
 
 from providers.base import ModelProvider
-from providers.fallback import FallbackProvider
-from providers.gemini import GeminiProvider
-from providers.openai_compat import OpenAICompatibleProvider
 
 load_dotenv()
 
@@ -36,12 +33,16 @@ def get_provider(name: str | None = None, **kwargs: Any) -> ModelProvider:
     provider_name = (name or os.getenv("DEFAULT_PROVIDER", "gemini")).lower().strip()
 
     if "fallback" in provider_name:
+        from providers.fallback import FallbackProvider
+
         providers_list = kwargs.get("providers")
         if not providers_list:
             raise ValueError("O provedor 'fallback' exige o argumento `providers=[...]`.")
         return FallbackProvider(providers=providers_list)
 
     if provider_name.startswith("gemini"):
+        from providers.gemini import GeminiProvider
+
         model = kwargs.get("model", os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"))
         return GeminiProvider(
             model=model,
@@ -50,6 +51,8 @@ def get_provider(name: str | None = None, **kwargs: Any) -> ModelProvider:
         )
 
     if provider_name.startswith("grok"):
+        from providers.openai_compat import OpenAICompatibleProvider
+
         model = kwargs.get("model", os.getenv("GROK_MODEL", "grok-2-latest"))
         return OpenAICompatibleProvider(
             model=model,
@@ -59,6 +62,8 @@ def get_provider(name: str | None = None, **kwargs: Any) -> ModelProvider:
         )
 
     if provider_name.startswith("openai"):
+        from providers.openai_compat import OpenAICompatibleProvider
+
         model = kwargs.get("model", os.getenv("OPENAI_MODEL", "gpt-4o"))
         return OpenAICompatibleProvider(
             model=model,
@@ -68,6 +73,8 @@ def get_provider(name: str | None = None, **kwargs: Any) -> ModelProvider:
         )
 
     if provider_name.startswith("deepseek"):
+        from providers.openai_compat import OpenAICompatibleProvider
+
         model = kwargs.get("model", os.getenv("DEEPSEEK_MODEL", "deepseek-chat"))
         return OpenAICompatibleProvider(
             model=model,
@@ -77,6 +84,8 @@ def get_provider(name: str | None = None, **kwargs: Any) -> ModelProvider:
         )
 
     if provider_name.startswith("ollama"):
+        from providers.openai_compat import OpenAICompatibleProvider
+
         model = kwargs.get("model", os.getenv("OLLAMA_MODEL", "llama3.2"))
         return OpenAICompatibleProvider(
             model=model,

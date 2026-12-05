@@ -1,15 +1,30 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+import ipaddress
 import json
 import os
 from typing import Any
+import urllib.parse
 import httpx
 from dotenv import load_dotenv
 
 from providers.base import ModelResponse, StreamChunk, ToolCall
 
 load_dotenv()
+
+
+def _is_loopback_url(url: str) -> bool:
+    """Identifica se a URL aponta para loopback local (localhost, 127.0.0.0/8 ou ::1)."""
+    hostname = urllib.parse.urlparse(url).hostname
+    if not hostname:
+        return False
+    if hostname.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
 
 
 class OpenAICompatibleProvider:
@@ -97,21 +112,7 @@ class OpenAICompatibleProvider:
         except Exception:
             return {"raw": args_str}
 
-    async def complete(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]],
-    ) -> ModelResponse:
-        url, headers, payload = self._build_request_payload(messages, tools)
-
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(url, headers=headers, json=payload)
-            if response.status_code >= 400:
-                raise RuntimeError(
-                    f"Erro de API [{response.status_code}] retornado por {self.base_url}: {response.text}"
-                )
-            data = response.json()
-
+    def _parse_completion_response(self, data: dict[str, Any]) -> ModelResponse:
         choice = data["choices"][0]["message"]
         content_text = choice.get("content") or ""
 
@@ -129,12 +130,31 @@ class OpenAICompatibleProvider:
                 )
 
         cost = self._calculate_cost(data.get("usage"))
-
         return ModelResponse(
             content=content_text,
             tool_calls=tool_calls,
             cost=cost,
         )
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> ModelResponse:
+        url, headers, payload = self._build_request_payload(messages, tools)
+
+        async with httpx.AsyncClient(
+            timeout=self.timeout,
+            trust_env=not _is_loopback_url(self.base_url),
+        ) as client:
+            response = await client.post(url, headers=headers, json=payload)
+            if response.status_code >= 400:
+                raise RuntimeError(
+                    f"Erro de API [{response.status_code}] retornado por {self.base_url}: {response.text}"
+                )
+            data = response.json()
+
+        return self._parse_completion_response(data)
 
     async def stream(
         self,
@@ -146,13 +166,25 @@ class OpenAICompatibleProvider:
         tool_calls_by_index: dict[int, dict[str, Any]] = {}
         usage: dict[str, Any] | None = None
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout,
+            trust_env=not _is_loopback_url(self.base_url),
+        ) as client:
             async with client.stream("POST", url, headers=headers, json=payload) as response:
                 if response.status_code >= 400:
                     error_body = (await response.aread()).decode("utf-8", errors="replace")
                     raise RuntimeError(
                         f"Erro de API [{response.status_code}] retornado por {self.base_url}: {error_body}"
                     )
+
+                content_type = response.headers.get("content-type", "").lower()
+                if "application/json" in content_type:
+                    data = json.loads((await response.aread()).decode("utf-8", errors="replace"))
+                    parsed = self._parse_completion_response(data)
+                    if parsed.content:
+                        yield StreamChunk(text_delta=parsed.content)
+                    yield StreamChunk(response=parsed)
+                    return
 
                 async for line in response.aiter_lines():
                     stripped = line.strip()

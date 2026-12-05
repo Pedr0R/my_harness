@@ -6,6 +6,8 @@ from dataclasses import FrozenInstanceError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 import unittest
@@ -130,6 +132,23 @@ class TestGetProviderFactory(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             get_provider("unknown_vendor")
+
+    def test_lazy_providers_import_does_not_load_google_genai(self) -> None:
+        code = (
+            "import sys\n"
+            "import providers\n"
+            "from providers import get_provider\n"
+            "assert callable(get_provider)\n"
+            "assert 'google.genai' not in sys.modules, 'google.genai carregado em import providers'\n"
+            "try:\n"
+            "    getattr(providers, 'nonexistent_attr')\n"
+            "except AttributeError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise AssertionError('AttributeError esperado para atributo inexistente')\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
 
 class TestFallbackProvider(unittest.TestCase):
@@ -504,6 +523,79 @@ class TestOpenAICompatibleProvider(unittest.TestCase):
             self._run_with_server(500, {"error": "boom"}, call)
         self.assertIn("500", str(ctx.exception))
         self.assertIn("boom", str(ctx.exception))
+
+    def test_is_loopback_url_and_trust_env_policy(self) -> None:
+        from providers.openai_compat import _is_loopback_url
+
+        self.assertTrue(_is_loopback_url("http://127.0.0.1:8000/v1"))
+        self.assertTrue(_is_loopback_url("http://localhost:11434/v1"))
+        self.assertTrue(_is_loopback_url("http://[::1]:8000/v1"))
+        self.assertFalse(_is_loopback_url("https://api.openai.com/v1"))
+        self.assertFalse(_is_loopback_url(""))
+
+        fake_response = mock.MagicMock()
+        fake_response.status_code = 200
+        fake_response.json.return_value = {"choices": [{"message": {"content": "ok"}}]}
+
+        fake_stream_response = mock.MagicMock()
+        fake_stream_response.status_code = 200
+
+        async def empty_lines() -> AsyncIterator[str]:
+            if False:
+                yield ""
+
+        fake_stream_response.aiter_lines = empty_lines
+        stream_cm = mock.MagicMock()
+        stream_cm.__aenter__ = mock.AsyncMock(return_value=fake_stream_response)
+        stream_cm.__aexit__ = mock.AsyncMock(return_value=False)
+
+        fake_client = mock.MagicMock()
+        fake_client.post = mock.AsyncMock(return_value=fake_response)
+        fake_client.stream.return_value = stream_cm
+
+        client_cm = mock.MagicMock()
+        client_cm.__aenter__ = mock.AsyncMock(return_value=fake_client)
+        client_cm.__aexit__ = mock.AsyncMock(return_value=False)
+
+        with mock.patch("providers.openai_compat.httpx.AsyncClient", return_value=client_cm) as mock_cls:
+            local_p = OpenAICompatibleProvider(model="m", api_key="k", base_url="http://127.0.0.1:9000/v1")
+            asyncio.run(local_p.complete([{"role": "user", "content": "hi"}], []))
+            self.assertIs(mock_cls.call_args.kwargs["trust_env"], False)
+
+            async def run_local_stream() -> list[StreamChunk]:
+                return [c async for c in local_p.stream([{"role": "user", "content": "hi"}], [])]
+
+            asyncio.run(run_local_stream())
+            self.assertIs(mock_cls.call_args.kwargs["trust_env"], False)
+
+            ext_p = OpenAICompatibleProvider(model="m", api_key="k", base_url="https://api.openai.com/v1")
+            asyncio.run(ext_p.complete([{"role": "user", "content": "hi"}], []))
+            self.assertIs(mock_cls.call_args.kwargs["trust_env"], True)
+
+            async def run_ext_stream() -> list[StreamChunk]:
+                return [c async for c in ext_p.stream([{"role": "user", "content": "hi"}], [])]
+
+            asyncio.run(run_ext_stream())
+            self.assertIs(mock_cls.call_args.kwargs["trust_env"], True)
+
+    def test_stream_handles_non_sse_json_response(self) -> None:
+        response_json = {
+            "choices": [{"message": {"role": "assistant", "content": "Fallback response from JSON."}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 20},
+        }
+
+        async def call(base_url: str) -> list[StreamChunk]:
+            provider = OpenAICompatibleProvider(model="m", api_key="k", base_url=base_url)
+            return [chunk async for chunk in provider.stream([{"role": "user", "content": "hi"}], [])]
+
+        emitted, _ = self._run_with_server(200, response_json, call, content_type="application/json")
+        self.assertEqual(len(emitted), 2)
+        self.assertEqual(emitted[0], StreamChunk(text_delta="Fallback response from JSON."))
+        final = emitted[1].response
+        self.assertIsNotNone(final)
+        assert final is not None
+        self.assertEqual(final.content, "Fallback response from JSON.")
+        self.assertEqual(final.cost, round((120 * 2.5 + 20 * 10.0) / 1_000_000, 6))
 
 
 class TestGeminiProvider(unittest.TestCase):
