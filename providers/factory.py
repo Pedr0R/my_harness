@@ -82,6 +82,21 @@ def get_provider(name: str | None = None, **kwargs: Any) -> ModelProvider:
             timeout=kwargs.get("timeout", 90.0),
         )
 
+    if provider_name == "replay":
+        from providers.replay import ReplayProvider
+
+        source = kwargs.get("source") or kwargs.get("model") or os.getenv("MYHNS_REPLAY_FIXTURE")
+        if not source:
+            raise ValueError(
+                "O provedor 'replay' exige o caminho da fixture em `source` "
+                "(ou `--model <fixture.json>` / MYHNS_REPLAY_FIXTURE)."
+            )
+        return ReplayProvider(
+            source,
+            strict_history=kwargs.get("strict_history", True),
+            ignore_system_message=kwargs.get("ignore_system_message", True),
+        )
+
     if provider_name.startswith("ollama"):
         from providers.openai_compat import OpenAICompatibleProvider
 
@@ -95,5 +110,5 @@ def get_provider(name: str | None = None, **kwargs: Any) -> ModelProvider:
 
     raise ValueError(
         f"Provedor não reconhecido: '{provider_name}'. "
-        f"Opções disponíveis: 'gemini', 'grok', 'openai', 'deepseek', 'ollama', 'fallback'."
+        f"Opções disponíveis: 'gemini', 'grok', 'openai', 'deepseek', 'ollama', 'replay', 'fallback'."
     )
