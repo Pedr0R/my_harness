@@ -20,7 +20,7 @@ from agent import (
     EventType,
     discover_context,
 )
-from guardrails import GuardrailsConfig, build_guardrails
+from guardrails import BaseGuardrail, GuardrailsConfig, build_guardrails, sanitize_with_guardrails
 from providers import get_provider
 from session import (
     DEFAULT_SESSIONS_DIR,
@@ -79,8 +79,29 @@ def validate_headless_limits(max_turns: int | None, max_cost: float | None) -> N
             raise ValueError(f"--max-cost inválido ({max_cost!r}): informe um valor numérico > 0.")
 
 
+def _sanitize_tool_args(
+    value: Any,
+    guardrails: list[BaseGuardrail],
+    tool_name: str,
+) -> Any:
+    """Redige segredos recursivamente em argumentos de ferramentas antes da serialização."""
+    if not guardrails:
+        return value
+    if isinstance(value, str):
+        return sanitize_with_guardrails(guardrails, tool_name, value)
+    if isinstance(value, dict):
+        return {k: _sanitize_tool_args(v, guardrails, tool_name) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_tool_args(item, guardrails, tool_name) for item in value]
+    return value
+
+
 def resolve_headless_prompt(prompt_arg: str, stdin_stream: TextIO | None = None) -> str:
-    """Combina o prompt passado em ``-p`` com eventual entrada enviada via pipe (stdin)."""
+    """Resolve o prompt de ``-p`` ou lê entrada via pipe (``stdin``) quando omitido ou ``-``."""
+    arg_clean = prompt_arg.strip()
+    if arg_clean and arg_clean != "-":
+        return arg_clean
+
     stream = sys.stdin if stdin_stream is None else stdin_stream
     piped = ""
     if stream is not None:
@@ -89,12 +110,7 @@ def resolve_headless_prompt(prompt_arg: str, stdin_stream: TextIO | None = None)
         if not is_tty:
             piped = stream.read()
 
-    arg_clean = prompt_arg.strip()
     piped_clean = piped.strip()
-    if arg_clean and piped_clean:
-        return f"{arg_clean}\n\n{piped_clean}"
-    if arg_clean:
-        return arg_clean
     if piped_clean:
         return piped_clean
     raise ValueError("Prompt vazio: informe o texto em -p/--print ou envie via pipe (stdin).")
@@ -106,6 +122,7 @@ def serialize_agent_event(
     session_id: str | None = None,
     turns: int | None = None,
     cost: float | None = None,
+    guardrails: list[BaseGuardrail] | None = None,
 ) -> dict[str, Any]:
     """Serializa um ``AgentEvent`` para NDJSON (``stream-json``)."""
     payload: dict[str, Any] = {"type": event.type.value}
@@ -118,7 +135,12 @@ def serialize_agent_event(
         payload["text"] = event.text
     elif event.type is EventType.TOOL_START:
         payload["tool_name"] = event.tool_name
-        payload["tool_args"] = dict(event.tool_args) if event.tool_args is not None else {}
+        raw_args = dict(event.tool_args) if event.tool_args is not None else {}
+        payload["tool_args"] = (
+            _sanitize_tool_args(raw_args, guardrails, event.tool_name or "")
+            if guardrails
+            else raw_args
+        )
         if event.tool_call_id is not None:
             payload["tool_call_id"] = event.tool_call_id
     elif event.type is EventType.TOOL_END:
@@ -192,7 +214,7 @@ def _create_headless_approval_gate(denied_tools: list[str], agent_name: str | No
             ApprovalAction.REJECT,
             reason=(
                 f"modo headless não interativo{who}: ferramenta '{tool_name}' recusada "
-                "sem --auto-approve ou regra de permissão."
+                "sem --auto-approve ou regra de permissão"
             ),
         )
 
@@ -341,10 +363,10 @@ async def run_headless(
     prev_msg_count = len(agent.messages)
     prev_turns = agent.n_turns
     prev_cost = agent.cost
-    if max_turns is not None:
-        agent.max_turns = prev_turns + max_turns
-    if max_cost is not None:
-        agent.max_cost = prev_cost + float(max_cost)
+    turn_budget = max_turns if max_turns is not None else agent.max_turns
+    cost_budget = float(max_cost) if max_cost is not None else agent.max_cost
+    agent.max_turns = prev_turns + turn_budget
+    agent.max_cost = prev_cost + cost_budget
 
     def persist_session() -> pathlib.Path:
         session_data["updated_at"] = datetime.now().isoformat()
@@ -375,10 +397,16 @@ async def run_headless(
         async with contextlib.aclosing(agent.run_stream(prompt)) as events:
             async for event in events:
                 if event.type is EventType.TOOL_START:
+                    raw_args = dict(event.tool_args) if event.tool_args is not None else {}
+                    sanitized_args = _sanitize_tool_args(
+                        raw_args,
+                        agent.guardrails,
+                        event.tool_name or "",
+                    )
                     entry: dict[str, Any] = {
                         "id": event.tool_call_id,
                         "name": event.tool_name,
-                        "args": dict(event.tool_args) if event.tool_args is not None else {},
+                        "args": sanitized_args,
                         "output": None,
                         "agent_name": event.agent_name,
                     }
@@ -405,6 +433,7 @@ async def run_headless(
                         session_id=session_data["session_id"],
                         turns=ev_turns,
                         cost=ev_cost,
+                        guardrails=agent.guardrails,
                     )
                     out_stream.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
                     out_stream.flush()

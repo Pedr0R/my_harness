@@ -482,7 +482,17 @@ class _VersionAction(argparse.Action):
 
 
 def _configure_utf8_streams() -> None:
-    """Reconfigura stdout/stderr para UTF-8 quando suportado pelo terminal."""
+    """Reconfigura stdin (não-TTY), stdout e stderr para UTF-8 quando suportado."""
+    stdin_stream = sys.stdin
+    if stdin_stream is not None:
+        isatty = getattr(stdin_stream, "isatty", None)
+        is_tty = bool(callable(isatty) and isatty())
+        reconfigure_in = getattr(stdin_stream, "reconfigure", None)
+        if not is_tty and callable(reconfigure_in):
+            try:
+                reconfigure_in(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):

@@ -75,6 +75,15 @@ class _PipeStdin(io.StringIO):
         return False
 
 
+class _BlockingNonTTYStdin(io.StringIO):
+    def isatty(self) -> bool:
+        return False
+
+    def read(self, size: int | None = -1) -> str:
+        del size
+        raise AssertionError("non-TTY stdin must not be read when explicit -p prompt is provided")
+
+
 class TestHeadlessArgsAndPrompt(unittest.TestCase):
     def test_parse_args_headless_flags_and_defaults(self) -> None:
         default_args = main.parse_args([])
@@ -106,15 +115,15 @@ class TestHeadlessArgsAndPrompt(unittest.TestCase):
 
     def test_resolve_headless_prompt_handles_arg_pipe_combined_empty_and_tty(self) -> None:
         self.assertEqual(headless.resolve_headless_prompt("  olá  ", _TTYStdin("")), "olá")
+        self.assertEqual(headless.resolve_headless_prompt("  olá  ", _BlockingNonTTYStdin("nunca ler")), "olá")
         self.assertEqual(headless.resolve_headless_prompt("", _PipeStdin("  via pipe \n")), "via pipe")
-        self.assertEqual(
-            headless.resolve_headless_prompt("instrução", _PipeStdin("contexto")),
-            "instrução\n\ncontexto",
-        )
+        self.assertEqual(headless.resolve_headless_prompt("-", _PipeStdin("  via hifen \n")), "via hifen")
         with self.assertRaises(ValueError):
             headless.resolve_headless_prompt("   ", _PipeStdin("   \n"))
         with self.assertRaises(ValueError):
             headless.resolve_headless_prompt("", _TTYStdin(""))
+        with self.assertRaises(ValueError):
+            headless.resolve_headless_prompt("-", _TTYStdin(""))
 
 
 class TestHeadlessFormatsAndExitCodes(unittest.TestCase):
@@ -395,6 +404,7 @@ class TestHeadlessFormatsAndExitCodes(unittest.TestCase):
             payload = json.loads(out.getvalue())
             self.assertIn("write_file", payload["error"])
             self.assertIn("recusada", payload["tool_calls"][0]["output"].lower())
+            self.assertNotIn("..", payload["tool_calls"][0]["output"])
 
             # Subagent refusal also triggers exit code 3 without calling input()
             p_sub = _FakeProvider(
@@ -477,6 +487,145 @@ class TestHeadlessFormatsAndExitCodes(unittest.TestCase):
             self.assertIn("blocked", payload["tool_calls"][0]["output"].lower())
             self.assertIn("blocked", payload["tool_calls"][1]["output"].lower())
             self.assertIn("[REDACTED]", payload["tool_calls"][2]["output"])
+
+    def test_secrets_redacted_in_tool_args_json_and_stream_json(self) -> None:
+        secret = "sk-proj-1234567890abcdef123456"
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            sessions_dir = root / "sessions"
+
+            out_json = io.StringIO()
+            res_json = asyncio.run(
+                headless.run_headless(
+                    "Crie secret_json.txt",
+                    output_format="json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=_FakeProvider(
+                        [
+                            ModelResponse(
+                                content="",
+                                tool_calls=[
+                                    ToolCall(
+                                        id="wj1",
+                                        name="write_file",
+                                        args={"path": "secret_json.txt", "content": f"OPENAI_API_KEY={secret}\n"},
+                                    )
+                                ],
+                            ),
+                            ModelResponse(content="Salvo json."),
+                        ]
+                    ),
+                    auto_approve=True,
+                    checkpointing=False,
+                    stdout=out_json,
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res_json.exit_code, 0)
+            raw_json = out_json.getvalue()
+            self.assertNotIn(secret, raw_json)
+            payload = json.loads(raw_json)
+            self.assertIn("[REDACTED]", payload["tool_calls"][0]["args"]["content"])
+
+            out_stream = io.StringIO()
+            res_stream = asyncio.run(
+                headless.run_headless(
+                    "Crie secret_stream.txt",
+                    output_format="stream-json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=_FakeProvider(
+                        [
+                            ModelResponse(
+                                content="",
+                                tool_calls=[
+                                    ToolCall(
+                                        id="ws1",
+                                        name="write_file",
+                                        args={"path": "secret_stream.txt", "content": f"OPENAI_API_KEY={secret}\n"},
+                                    )
+                                ],
+                            ),
+                            ModelResponse(content="Salvo stream."),
+                        ]
+                    ),
+                    auto_approve=True,
+                    checkpointing=False,
+                    stdout=out_stream,
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res_stream.exit_code, 0)
+            raw_stream = out_stream.getvalue()
+            self.assertNotIn(secret, raw_stream)
+            events = [json.loads(line) for line in raw_stream.strip().splitlines()]
+            tool_starts = [ev for ev in events if ev["type"] == "tool_start"]
+            self.assertEqual(len(tool_starts), 1)
+            self.assertIn("[REDACTED]", tool_starts[0]["tool_args"]["content"])
+
+    def test_resume_session_exceeding_default_limits_without_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            sessions_dir = root / "sessions"
+
+            res1 = asyncio.run(
+                headless.run_headless(
+                    "Turno caro",
+                    output_format="json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=_FakeProvider([ModelResponse(content="Gasto alto", cost=6.0)]),
+                    max_cost=10.0,
+                    checkpointing=False,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res1.exit_code, 0)
+            assert res1.session_id is not None
+            assert res1.persisted_file is not None
+
+            out2 = io.StringIO()
+            res2 = asyncio.run(
+                headless.run_headless(
+                    "Continuar sem flags",
+                    output_format="json",
+                    session_id=res1.session_id,
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=_FakeProvider([ModelResponse(content="Retomado após $6.00!", cost=0.10)]),
+                    checkpointing=False,
+                    stdout=out2,
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res2.exit_code, 0, out2.getvalue())
+            self.assertEqual(res2.turns, 1)
+            self.assertEqual(res2.result, "Retomado após $6.00!")
+
+            # Simula sessão com n_turns acima do padrão (50) e retoma sem --max-turns
+            saved_data = json.loads(res1.persisted_file.read_text(encoding="utf-8"))
+            saved_data["n_turns"] = 55
+            res1.persisted_file.write_text(json.dumps(saved_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            out3 = io.StringIO()
+            res3 = asyncio.run(
+                headless.run_headless(
+                    "Continuar após 55 turnos",
+                    output_format="json",
+                    session_id=res1.session_id,
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=_FakeProvider([ModelResponse(content="Retomado após 55 turnos!", cost=0.05)]),
+                    checkpointing=False,
+                    stdout=out3,
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res3.exit_code, 0, out3.getvalue())
+            self.assertEqual(res3.turns, 1)
+            self.assertEqual(res3.result, "Retomado após 55 turnos!")
 
     def test_session_persistence_and_resume_via_session_flag(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -608,6 +757,84 @@ class TestHeadlessReplayAndSubprocess(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             payload = json.loads(proc.stdout.strip())
+            self.assertEqual(payload["result"], "Arquivo notes.txt criado e validado.")
+            self.assertEqual((root / "notes.txt").read_text(encoding="utf-8"), "offline replay ok\n")
+
+    def test_subprocess_explicit_prompt_with_open_non_tty_stdin_does_not_hang(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            sessions_dir = root / "sessions"
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "main.py"),
+                    "-C",
+                    str(root),
+                    "--sessions-dir",
+                    str(sessions_dir),
+                    "--no-checkpoint",
+                    "--provider",
+                    "replay",
+                    "--model",
+                    str(FIXTURE_PATH),
+                    "--auto-approve",
+                    "--output-format",
+                    "json",
+                    "-p",
+                    "Crie notes.txt e confirme o conteúdo.",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=REPO_ROOT,
+            )
+            try:
+                returncode = proc.wait(timeout=15)
+                stdout_bytes = proc.stdout.read() if proc.stdout is not None else b""
+                stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            finally:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            self.assertEqual(returncode, 0, stderr_bytes.decode("utf-8", errors="replace"))
+            payload = json.loads(stdout_bytes.decode("utf-8").strip())
+            self.assertEqual(payload["result"], "Arquivo notes.txt criado e validado.")
+
+    def test_piped_utf8_stdin_subprocess_with_utf8_mode_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            sessions_dir = root / "sessions"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-X",
+                    "utf8=0",
+                    str(REPO_ROOT / "main.py"),
+                    "-C",
+                    str(root),
+                    "--sessions-dir",
+                    str(sessions_dir),
+                    "--no-checkpoint",
+                    "--provider",
+                    "replay",
+                    "--model",
+                    str(FIXTURE_PATH),
+                    "--auto-approve",
+                    "--output-format",
+                    "json",
+                    "-p",
+                ],
+                input="Crie notes.txt e confirme o conteúdo.\n".encode("utf-8"),
+                capture_output=True,
+                cwd=REPO_ROOT,
+                timeout=30,
+            )
+            stderr_text = proc.stderr.decode("utf-8", errors="replace")
+            self.assertEqual(proc.returncode, 0, stderr_text)
+            payload = json.loads(proc.stdout.decode("utf-8").strip())
             self.assertEqual(payload["result"], "Arquivo notes.txt criado e validado.")
             self.assertEqual((root / "notes.txt").read_text(encoding="utf-8"), "offline replay ok\n")
 
