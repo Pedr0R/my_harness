@@ -23,6 +23,7 @@ from session import (
 if TYPE_CHECKING:
     from agent import Agent, AgentEvent, ApprovalDecision
     from guardrails import GuardrailsConfig
+    from permissions import PermissionManager
 
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
@@ -31,10 +32,15 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "AgentLimitError": ("agent", "AgentLimitError"),
     "ApprovalAction": ("agent", "ApprovalAction"),
     "ApprovalDecision": ("agent", "ApprovalDecision"),
+    "ApprovalMode": ("permissions", "ApprovalMode"),
     "EventType": ("agent", "EventType"),
     "discover_context": ("agent", "discover_context"),
     "GuardrailsConfig": ("guardrails", "GuardrailsConfig"),
     "build_guardrails": ("guardrails", "build_guardrails"),
+    "PermissionEffect": ("permissions", "PermissionEffect"),
+    "PermissionManager": ("permissions", "PermissionManager"),
+    "load_permissions": ("permissions", "load_permissions"),
+    "suggest_permission_rule": ("permissions", "suggest_permission_rule"),
     "get_provider": ("providers", "get_provider"),
     "load_runtime_env": ("providers.env", "load_runtime_env"),
     "TOOL_SCHEMAS": ("tools", "TOOL_SCHEMAS"),
@@ -43,13 +49,34 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 }
 
 
+def _load_sibling_module(module_name: str) -> Any:
+    """Importa módulo irmão com fallback por arquivo para instalações editáveis antigas."""
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError:
+        module_path = pathlib.Path(__file__).resolve().parent / f"{module_name}.py"
+        if not module_path.is_file():
+            raise
+        spec = importlib.util.spec_from_file_location(module_name, module_path)
+        if spec is None or spec.loader is None:
+            raise
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(module_name, None)
+            raise
+        return module
+
+
 def __getattr__(name: str) -> Any:
     """Resolve módulos pesados sob demanda para manter boot rápido da CLI."""
     target = _LAZY_IMPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module_name, attr_name = target
-    value = getattr(importlib.import_module(module_name), attr_name)
+    value = getattr(_load_sibling_module(module_name), attr_name)
     globals()[name] = value
     return value
 
@@ -95,6 +122,7 @@ GUARDRAIL_CHOICES = (
 EXIT_COMMANDS = frozenset({"exit", "sair", "quit", "q"})
 
 _THEME_CHOICES = ("dark", "light", "colorblind", "ansi", "plain")
+_APPROVAL_MODE_CHOICES = ("default", "acceptEdits", "plan", "auto")
 
 _APPROVAL_RESPONSE_MAP: dict[str, str] = {
     "": "reject",
@@ -360,6 +388,7 @@ def create_approval_prompt(
     agent_name: str | None = None,
     ui: Any = None,
     spinner: Any = None,
+    permission_manager: PermissionManager | None = None,
 ) -> Any:
     """Cria callback HitL serializado por `asyncio.Lock` com atribuição opcional de subagente."""
     import asyncio
@@ -388,6 +417,48 @@ def create_approval_prompt(
 
                 decision = parse_approval_response(raw)
                 if decision is not None:
+                    if (
+                        decision.action is _attr("ApprovalAction").APPROVE_ALL
+                        and permission_manager is not None
+                    ):
+                        suggested = _attr("suggest_permission_rule")(
+                            tool_name,
+                            args,
+                            workspace_dir=permission_manager.workspace_dir,
+                        )
+                        save_prompt = (
+                            f"Salvar regra persistente — sempre permitir '{suggested}'? "
+                            "[p] projeto / [u] usuário / [n] apenas sessão: "
+                        )
+                        try:
+                            save_raw = await asyncio.to_thread(input, save_prompt)
+                        except EOFError:
+                            save_raw = "n"
+                        choice = save_raw.strip().lower()
+                        scope: str | None = None
+                        if choice in {"p", "projeto", "project", "s", "sim", "y", "yes"}:
+                            scope = "project"
+                        elif choice in {"u", "usuario", "usuário", "user"}:
+                            scope = "user"
+                        if scope is not None:
+                            try:
+                                saved_path = permission_manager.save_rule(
+                                    suggested,
+                                    _attr("PermissionEffect").ALLOW,
+                                    scope=scope,
+                                )
+                                msg = f"Regra '{suggested}' salva em {saved_path}."
+                                if rich:
+                                    ui.write(ui.status("ok", msg))
+                                else:
+                                    print(f"[Permissões]: {msg}")
+                            except (ValueError, OSError) as exc:
+                                err_msg = f"Não foi possível salvar regra '{suggested}': {exc}"
+                                if rich:
+                                    ui.write(ui.status("error", err_msg))
+                                else:
+                                    print(f"[Permissões - erro]: {err_msg}")
+                            return _attr("ApprovalDecision")(_attr("ApprovalAction").APPROVE)
                     return decision
                 print("Resposta inválida. Digite 's' (sim), 'n' (não) ou 'a' (aprovar todas na sessão).")
 
@@ -396,6 +467,7 @@ def create_approval_prompt(
         agent_name=child_name,
         ui=ui,
         spinner=spinner,
+        permission_manager=permission_manager,
     )
     _prompt.lock = active_lock  # type: ignore[attr-defined]
     return _prompt
@@ -557,6 +629,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Aprova automaticamente chamadas de ferramentas sem pedir confirmação interativa.",
     )
     parser.add_argument(
+        "--approval-mode",
+        dest="approval_mode",
+        choices=_APPROVAL_MODE_CHOICES,
+        default=None,
+        help="Modo de aprovação de ferramentas (default, acceptEdits, plan, auto).",
+    )
+    parser.add_argument(
+        "--allow",
+        dest="allow_rules",
+        action="append",
+        default=[],
+        help="Regra allow adicional via CLI (ex.: 'bash(pytest*)'). Pode ser repetida.",
+    )
+    parser.add_argument(
+        "--deny",
+        dest="deny_rules",
+        action="append",
+        default=[],
+        help="Regra deny adicional via CLI (ex.: 'bash(curl *)'). Pode ser repetida.",
+    )
+    parser.add_argument(
+        "--ask",
+        dest="ask_rules",
+        action="append",
+        default=[],
+        help="Regra ask adicional via CLI (ex.: 'write_file(README.md)'). Pode ser repetida.",
+    )
+    parser.add_argument(
         "--no-stream",
         dest="streaming",
         action="store_false",
@@ -605,6 +705,7 @@ def _print_banner(
     print("          digite '/resume [session_id|last]' para retomar a última sessão salva.")
     print("          digite '/sessions' para listar as sessões salvas.")
     print("          digite '/undo' para desfazer as alterações do último turno.")
+    print("          digite '/permissions [mode ...]' para listar regras ou trocar o modo.")
     print("          digite '/auto-approve [on|off]' para alternar aprovação automática.")
     if agent.auto_approve:
         print("Modo auto-approve ativo: ferramentas serão aprovadas automaticamente.")
@@ -637,7 +738,11 @@ def _print_rich_banner(
         label = f"{dot} {checkpoint_status}" if active else f"{ui.glyphs['warn']} {checkpoint_status}"
         info.append(("Checkpoint", label))
     guardrails = list(getattr(agent, "guardrails", None) or [])
-    approval = "HitL auto" if agent.auto_approve else "HitL manual"
+    perm_mgr = getattr(agent, "permission_manager", None)
+    if perm_mgr is not None:
+        approval = f"modo {perm_mgr.mode.value}"
+    else:
+        approval = "HitL auto" if agent.auto_approve else "HitL manual"
     info.append(("Guardrails", f"{dot} {len(guardrails)} ativos {sep} {approval}"))
     info.append(("Sessão", str(session_data["session_id"])))
     notes: list[str] = []
@@ -646,7 +751,9 @@ def _print_rich_banner(
     if resumed:
         interactions = len(session_data["history"]) // 2
         notes.append(f"Sessão retomada: {interactions} interações, {agent.n_turns} turnos internos")
-    hint = f" {sep} ".join(["/sessions", "/load", "/resume", "/undo", "/auto-approve", "/theme", "memory", "exit"])
+    hint = f" {sep} ".join(
+        ["/sessions", "/load", "/resume", "/undo", "/permissions", "/auto-approve", "/theme", "memory", "exit"]
+    )
     ui.write(ui.render_banner(_get_package_version(), info, hint, notes=notes) + "\n")
 
 
@@ -736,6 +843,12 @@ def _handle_auto_approve_command(raw_arg: str, agent: Agent, ui: Any = None) -> 
             print("\n[Uso]: /auto-approve [on|off]\n")
         return
 
+    if getattr(agent, "permission_manager", None) is not None:
+        target_mode = (
+            _attr("ApprovalMode").AUTO if agent.auto_approve else _attr("ApprovalMode").DEFAULT
+        )
+        agent.permission_manager.set_mode(target_mode, source="session")
+
     status = "ATIVADO (aprovação automática)" if agent.auto_approve else "DESATIVADO (confirmação manual)"
     if ui is not None and ui.rich:
         ui.write("\n" + ui.status("warn" if agent.auto_approve else "ok", f"Auto-approve {status}") + "\n")
@@ -746,23 +859,69 @@ def _handle_auto_approve_command(raw_arg: str, agent: Agent, ui: Any = None) -> 
 
 def _load_ui_module() -> Any:
     """Importa `ui` via importlib, com fallback para o arquivo irmão em instalações editáveis antigas."""
-    try:
-        return importlib.import_module("ui")
-    except ModuleNotFoundError:
-        ui_path = pathlib.Path(__file__).resolve().parent / "ui.py"
-        if not ui_path.is_file():
-            raise
-        spec = importlib.util.spec_from_file_location("ui", ui_path)
-        if spec is None or spec.loader is None:
-            raise
-        module = importlib.util.module_from_spec(spec)
-        sys.modules["ui"] = module
+    return _load_sibling_module("ui")
+
+
+def _load_permissions_module() -> Any:
+    """Importa `permissions` via importlib, com fallback para o arquivo irmão."""
+    return _load_sibling_module("permissions")
+
+
+def _handle_permissions_command(raw_arg: str, agent: Agent, ui: Any = None) -> None:
+    """Lista as regras efetivas e suas origens ou altera o modo de aprovação na sessão."""
+    rich = ui is not None and ui.rich
+    manager = getattr(agent, "permission_manager", None)
+    if manager is None:
+        msg = "Gerenciador de permissões não configurado nesta sessão."
+        if rich:
+            ui.write("\n" + ui.status("warn", msg) + "\n")
+        else:
+            print(f"\n[Permissões]: {msg}\n")
+        return
+
+    arg = raw_arg.strip()
+    if not arg:
+        summary_lines = manager.format_summary()
+        if rich:
+            rows = [ui.paint(line, "text") for line in summary_lines]
+            ui.write("\n" + ui.panel("Permissões efetivas", rows) + "\n")
+            return
+        print("\n[Permissões Efetivas]:")
+        for line in summary_lines:
+            print(f"  {line}")
+        print("-" * 60 + "\n")
+        return
+
+    if arg.lower() == "mode" or arg.lower().startswith("mode "):
+        mode_arg = arg[4:].strip()
+        if not mode_arg:
+            usage = f"Uso: /permissions mode <{'|'.join(_APPROVAL_MODE_CHOICES)}>"
+            if rich:
+                ui.write("\n" + ui.status("warn", usage) + "\n")
+            else:
+                print(f"\n[Uso]: {usage}\n")
+            return
         try:
-            spec.loader.exec_module(module)
-        except Exception:
-            sys.modules.pop("ui", None)
-            raise
-        return module
+            new_mode = manager.set_mode(mode_arg, source="session")
+        except ValueError as exc:
+            if rich:
+                ui.write("\n" + ui.status("warn", str(exc)) + "\n")
+            else:
+                print(f"\n[Permissões]: {exc}\n")
+            return
+        agent.auto_approve = new_mode is _attr("ApprovalMode").AUTO
+        msg = f"Modo de aprovação alterado para '{new_mode.value}' (sessão)."
+        if rich:
+            ui.write("\n" + ui.status("ok", msg) + "\n")
+        else:
+            print(f"\n[Permissões]: {msg}\n")
+        return
+
+    usage = f"Uso: /permissions [mode <{'|'.join(_APPROVAL_MODE_CHOICES)}>]"
+    if rich:
+        ui.write("\n" + ui.status("warn", usage) + "\n")
+    else:
+        print(f"\n[Uso]: {usage}\n")
 
 
 def _handle_theme_command(raw_arg: str, ui: Any, config_path: pathlib.Path | None = None) -> None:
@@ -837,6 +996,12 @@ async def terminal_chat(
     workspace_dir: str | pathlib.Path | None = None,
     theme: str | None = None,
     plain: bool = False,
+    approval_mode: str | None = None,
+    allow_rules: list[str] | None = None,
+    deny_rules: list[str] | None = None,
+    ask_rules: list[str] | None = None,
+    user_settings_path: str | pathlib.Path | None = None,
+    project_settings_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     import asyncio
     import contextlib
@@ -851,6 +1016,22 @@ async def terminal_chat(
         if workspace_dir is not None
         else pathlib.Path.cwd().resolve()
     )
+    perm_mod = _load_permissions_module()
+    cli_mode = approval_mode if approval_mode is not None else ("auto" if auto_approve else None)
+    permission_manager = perm_mod.load_permissions(
+        workspace_dir=active_work_dir,
+        cli_mode=cli_mode,
+        cli_allow=allow_rules,
+        cli_deny=deny_rules,
+        cli_ask=ask_rules,
+        user_settings_path=user_settings_path,
+        project_settings_path=project_settings_path,
+    )
+    for perm_error in permission_manager.errors:
+        print(f"[Aviso de permissões]: {perm_error}", file=sys.stderr)
+        if ui.rich:
+            ui.write(ui.status("warn", perm_error))
+
     provider_kwargs: dict[str, Any] = {"model": model_name} if model_name else {}
     provider = _attr("get_provider")(provider_name, **provider_kwargs)
     guardrails_config = build_guardrails_config(disabled_guardrails, root_dir=active_work_dir)
@@ -861,6 +1042,7 @@ async def terminal_chat(
     )
     instructions = f"{base_instructions}\n\n{discovered_ctx}" if discovered_ctx else base_instructions
     approval_lock = asyncio.Lock()
+    effective_auto_approve = permission_manager.mode is perm_mod.ApprovalMode.AUTO
     agent = _attr("Agent")(
         name="SWE-Agent",
         model=provider,
@@ -870,8 +1052,14 @@ async def terminal_chat(
         tool_schemas=_attr("TOOL_SCHEMAS"),
         checkpointing=checkpointing,
         workspace_dir=active_work_dir,
-        auto_approve=auto_approve,
-        approval_callback=create_approval_prompt(lock=approval_lock, ui=ui, spinner=spinner),
+        auto_approve=effective_auto_approve,
+        approval_callback=create_approval_prompt(
+            lock=approval_lock,
+            ui=ui,
+            spinner=spinner,
+            permission_manager=permission_manager,
+        ),
+        permission_manager=permission_manager,
     )
 
     if not checkpointing:
@@ -965,6 +1153,9 @@ async def terminal_chat(
             continue
         if lower_cmd == "/auto-approve" or lower_cmd.startswith("/auto-approve "):
             _handle_auto_approve_command(user_input[len("/auto-approve") :].strip(), agent, ui)
+            continue
+        if lower_cmd == "/permissions" or lower_cmd.startswith("/permissions "):
+            _handle_permissions_command(user_input[len("/permissions") :].strip(), agent, ui)
             continue
         if lower_cmd == "/theme" or lower_cmd.startswith("/theme "):
             _handle_theme_command(user_input[len("/theme") :].strip(), ui)
@@ -1150,6 +1341,10 @@ def cli(argv: list[str] | None = None) -> int:
                 workspace_dir=work_dir,
                 theme=cli_args.theme,
                 plain=cli_args.plain,
+                approval_mode=cli_args.approval_mode,
+                allow_rules=cli_args.allow_rules,
+                deny_rules=cli_args.deny_rules,
+                ask_rules=cli_args.ask_rules,
             )
         )
     except KeyboardInterrupt:

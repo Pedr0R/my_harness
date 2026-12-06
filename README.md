@@ -21,7 +21,7 @@ Um harness leve e modular para agentes autônomos de software (SWE Agents) em Py
 - **Streaming em Tempo Real**: Emissão progressiva de tokens e eventos de execução de ferramentas (`Agent.run_stream`), com suporte nativo em Gemini e APIs compatíveis via SSE, fallback para provedores sem streaming e flag `--no-stream`.
 - **Persistência de Sessões**: Salvamento automático após cada turno em `.sessions/<session_id>.json` e retomada via CLI (`--session`) ou comando `/load`.
 - **Guardrails de Segurança**: Sandboxing de caminhos (`read_file`/`write_file`/`search_replace`/`grep`/`list_dir`/`find_files`), bloqueio de comandos destrutivos no `bash`, redação automática de segredos (`[REDACTED]`) e detecção de loops de ferramentas.
-- **Confirmação Humana (HitL)**: Aprovação interativa antes de executar chamadas com efeito colateral (`bash`, `write_file`, `search_replace`), com suporte a aprovar a sessão (`a`), flag `--auto-approve` (`-y`) e comando `/auto-approve`.
+- **Confirmação Humana (HitL) e Permissões Persistentes**: Aprovação interativa antes de executar chamadas com efeito colateral (`bash`, `write_file`, `search_replace`), com regras granulares em `~/.myhns/settings.json` e `.myhns/settings.json`, modos nomeados (`default`, `acceptEdits`, `plan`, `auto`), salvamento rápido ao responder `a`, flag `--auto-approve` (`-y`) e comandos `/permissions` e `/auto-approve`.
 - **Checkpoint de Workspace e Rollback Automático**: Snapshots isolados via Git (`GIT_INDEX_FILE` temporário, sem poluir `git stash` ou `.git/index`), rollback automático em caso de falha/interrupção no meio do turno e comando manual `/undo` (ou `/rollback`), preservando `.sessions/` e alterações prévias do usuário.
 - **Compactação de Contexto**: Redução automática de mensagens para evitar estourar a janela de contexto.
 
@@ -35,6 +35,7 @@ my_harness/
 ├── .sessions/          # Histórico persistido de sessões em JSON (ignorado no Git)
 ├── main.py             # Chat interativo e entrypoint CLI
 ├── ui.py               # Identidade visual do terminal em stdlib (temas, card e tool rail)
+├── permissions.py      # Regras persistentes (settings.json) e modos de aprovação HitL
 ├── agent.py            # Loop de execução, compactação e limites do agente
 ├── session.py          # Persistência e validação de sessões em .sessions/
 ├── workspace.py        # Checkpoint/rollback via Git e política neutra de caminhos sensíveis
@@ -136,6 +137,8 @@ python main.py --disable-guardrail loop_detection
 python main.py --disable-guardrail all
 python main.py --no-checkpoint
 python main.py --auto-approve
+python main.py --approval-mode acceptEdits
+python main.py --allow "bash(pytest*)" --deny "bash(curl *)"
 python main.py --no-stream
 python main.py --theme light
 python main.py --plain
@@ -144,6 +147,40 @@ python main.py --plain
 Em terminais interativos (TTY), o tema padrão é `dark` (lilás pastel) e a preferência selecionada via `/theme` fica salva em `~/.myhns/config.json`. Para desativar cores ANSI e molduras Unicode, use `--plain` (`--no-color`) ou defina `NO_COLOR=1`.
 
 Também é possível controlar cada guardrail via variáveis de ambiente (`GUARDRAIL_PATH_SANDBOXING`, `GUARDRAIL_COMMAND_SAFETY`, `GUARDRAIL_SECRETS_REDACTION`, `GUARDRAIL_LOOP_DETECTION`) com `true`/`false`.
+
+### Permissões Persistentes (`settings.json`) e Modos de Aprovação
+
+O `myhns` carrega regras persistentes do usuário em `~/.myhns/settings.json` e do projeto em `.myhns/settings.json` com precedência **flags de CLI > projeto > usuário**:
+
+```json
+{
+  "approval_mode": "default",
+  "permissions": {
+    "allow": [
+      "bash(git status*)",
+      "bash(pytest*)",
+      "write_file(docs/**)",
+      "read_file(**)"
+    ],
+    "ask": [
+      "write_file(docs/secret.md)"
+    ],
+    "deny": [
+      "bash(curl *)"
+    ]
+  }
+}
+```
+
+- **Ordem de avaliação**: `deny` sempre vence, seguido pelo modo `plan` (somente leitura), depois `ask`, depois `allow` e, por fim, o modo ativo.
+- **Modos disponíveis (`--approval-mode` ou `/permissions mode <modo>`)**:
+  - `default`: pergunta confirmação em ferramentas com efeito colateral (`bash`, `write_file`, `search_replace`).
+  - `acceptEdits`: aprova `write_file` e `search_replace` automaticamente e pergunta para `bash`.
+  - `plan`: modo somente leitura (permite apenas `read_file`, `grep`, `list_dir` e `find_files`, bloqueando escritas e comandos).
+  - `auto`: equivale a `--auto-approve` (respeitando regras `deny` e `ask`).
+- **Salvar regra pelo prompt (`a`)**: ao responder `a` no prompt de confirmação, você pode salvar a regra sugerida (ex.: `bash(pytest*)`) no projeto (`.myhns/settings.json`), no usuário (`~/.myhns/settings.json`) ou apenas para a sessão atual.
+- **Guardrails intactos**: `command_safety` e `path_sandboxing` continuam bloqueando comandos destrutivos e caminhos fora do workspace ou arquivos sensíveis mesmo quando permitidos por regras `allow` ou modo `auto`.
+- **Tolerância a JSON inválido**: erros de sintaxe ou esquema inválido em `settings.json` exibem aviso claro sem derrubar a CLI.
 
 ### Testes Unitários e Lint:
 
@@ -170,6 +207,7 @@ O workflow de CI no GitHub Actions (`.github/workflows/ci.yml`) executa automati
 - `/load <session_id|last>`: Carrega uma sessão existente (ou `last` para a mais recente) sem reiniciar o terminal.
 - `/resume [session_id|last]`: Retoma a última sessão salva (padrão `last`) ou uma sessão específica pelo ID.
 - `/undo` (ou `/rollback`): Desfaz as alterações de arquivos realizadas pelo último turno concluído usando o checkpoint mais recente.
+- `/permissions [mode <default|acceptEdits|plan|auto>]`: Lista as regras efetivas de permissão com a origem de cada uma ou troca o modo de aprovação na sessão.
 - `/auto-approve [on|off]`: Ativa, desativa ou alterna a aprovação automática de chamadas de ferramentas na sessão atual.
 - `/theme [dark|light|colorblind|ansi|plain]`: Lista os temas disponíveis ou altera o tema visual do terminal, salvando a preferência em `~/.myhns/config.json`.
 
