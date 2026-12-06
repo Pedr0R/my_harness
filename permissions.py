@@ -43,7 +43,8 @@ _TOOL_NAME_RE = re.compile(r"^(?:\*|[A-Za-z_][A-Za-z0-9_-]*)$")
 _TWO_TOKEN_COMMANDS = frozenset(
     {"git", "npm", "pnpm", "yarn", "uv", "pip", "cargo", "docker", "kubectl", "poetry", "gh"}
 )
-_CHAIN_TOKENS = ("&&", "||", ";", "|", "`", "$(", "\n", "\r")
+_CHAIN_TOKENS = ("&&", "||", "&", ";", "|", "`", "$(", ">", "<", "\n", "\r")
+_UNSAFE_SUGGEST_CHARS = frozenset(";&|><`$\n\r()")
 
 
 class ApprovalMode(str, Enum):
@@ -133,10 +134,10 @@ def _normalize_path_for_glob(
         try:
             ws_resolved = pathlib.Path(workspace_dir).resolve()
             candidate = pathlib.Path(raw)
-            if candidate.is_absolute():
-                rel = candidate.resolve().relative_to(ws_resolved)
-                rel_posix = rel.as_posix()
-                return "." if rel_posix == "" else rel_posix
+            resolved = candidate.resolve() if candidate.is_absolute() else (ws_resolved / candidate).resolve()
+            rel = resolved.relative_to(ws_resolved)
+            rel_posix = rel.as_posix()
+            return "." if rel_posix == "" else rel_posix
         except (OSError, ValueError):
             pass
 
@@ -151,7 +152,11 @@ def _normalize_path_for_glob(
     return normalized
 
 
-def _compile_glob_regex(pattern: str) -> re.Pattern[str]:
+def _compile_glob_regex(
+    pattern: str,
+    *,
+    case_sensitive: bool | None = None,
+) -> re.Pattern[str]:
     norm_pat = pattern.strip().replace("\\", "/")
     while norm_pat.startswith("./"):
         norm_pat = norm_pat[2:]
@@ -183,7 +188,9 @@ def _compile_glob_regex(pattern: str) -> re.Pattern[str]:
             parts.append(re.escape(ch))
         i += 1
     parts.append("$")
-    return re.compile("".join(parts))
+    effective_case_sensitive = (os.name != "nt") if case_sensitive is None else case_sensitive
+    flags = 0 if effective_case_sensitive else re.IGNORECASE
+    return re.compile("".join(parts), flags)
 
 
 def match_path_glob(
@@ -191,25 +198,44 @@ def match_path_glob(
     pattern: str,
     *,
     workspace_dir: pathlib.Path | None = None,
+    case_sensitive: bool | None = None,
 ) -> bool:
     """Compara um caminho de arquivo/diretório contra um glob estilo ``docs/**``."""
     cleaned_pat = pattern.strip()
     if cleaned_pat in ("*", "**"):
         return True
     target = _normalize_path_for_glob(path_str, workspace_dir=workspace_dir)
-    regex = _compile_glob_regex(cleaned_pat)
+    regex = _compile_glob_regex(cleaned_pat, case_sensitive=case_sensitive)
     return regex.match(target) is not None
 
 
-def _scan_shell_command(cmd: str) -> tuple[bool, list[str]]:
-    """Detecta operadores de encadeamento/subshell não citados e extrai segmentos."""
+def _scan_shell_command(
+    cmd: str,
+    *,
+    is_windows: bool | None = None,
+) -> tuple[bool, list[str]]:
+    """Detecta operadores de encadeamento/redirecionamento/subshell e extrai segmentos."""
+    windows = (os.name == "nt") if is_windows is None else is_windows
     has_chaining = False
     segments: list[str] = []
     current: list[str] = []
     in_single = False
     in_double = False
+    in_redir = False
     i = 0
     n = len(cmd)
+
+    def _append_char(c: str) -> None:
+        if not in_redir:
+            current.append(c)
+
+    def _flush_segment() -> None:
+        nonlocal in_redir
+        seg = "".join(current).strip()
+        if seg:
+            segments.append(seg)
+        current.clear()
+        in_redir = False
 
     while i < n:
         ch = cmd[i]
@@ -217,13 +243,13 @@ def _scan_shell_command(cmd: str) -> tuple[bool, list[str]]:
         if in_single:
             if ch == "'":
                 in_single = False
-            current.append(ch)
+            _append_char(ch)
             i += 1
             continue
 
-        if ch == "\\" and i + 1 < n:
-            current.append(ch)
-            current.append(cmd[i + 1])
+        if not windows and ch == "\\" and i + 1 < n:
+            _append_char(ch)
+            _append_char(cmd[i + 1])
             i += 2
             continue
 
@@ -232,69 +258,84 @@ def _scan_shell_command(cmd: str) -> tuple[bool, list[str]]:
                 in_double = False
             elif ch == "`" or (ch == "$" and i + 1 < n and cmd[i + 1] == "("):
                 has_chaining = True
-            current.append(ch)
+            _append_char(ch)
             i += 1
             continue
 
-        if ch == "'":
+        if not windows and ch == "'":
             in_single = True
-            current.append(ch)
+            _append_char(ch)
             i += 1
             continue
         if ch == '"':
             in_double = True
-            current.append(ch)
+            _append_char(ch)
             i += 1
             continue
 
         if ch == "`" or (ch == "$" and i + 1 < n and cmd[i + 1] == "("):
             has_chaining = True
-            current.append(ch)
+            _append_char(ch)
             i += 1
             continue
 
         if cmd.startswith("&&", i) or cmd.startswith("||", i):
             has_chaining = True
-            segments.append("".join(current))
-            current.clear()
+            _flush_segment()
             i += 2
             continue
 
-        if ch in (";", "|", "\n", "\r"):
+        if ch in ("&", ";", "|", "\n", "\r"):
             has_chaining = True
-            segments.append("".join(current))
-            current.clear()
+            _flush_segment()
             i += 1
             continue
 
-        current.append(ch)
+        if ch in (">", "<"):
+            has_chaining = True
+            in_redir = True
+            i += 1
+            continue
+
+        _append_char(ch)
         i += 1
 
-    if current or segments:
-        segments.append("".join(current))
-    return has_chaining, [seg.strip() for seg in segments if seg.strip()]
+    if in_single or in_double:
+        has_chaining = True
+
+    _flush_segment()
+    return has_chaining, segments
 
 
-def match_bash_pattern(cmd: str, pattern: str, *, allow_chaining: bool) -> bool:
+def match_bash_pattern(
+    cmd: str,
+    pattern: str,
+    *,
+    allow_chaining: bool,
+    is_windows: bool | None = None,
+) -> bool:
     """Compara um comando shell contra um padrão estilo ``git status*``."""
+    windows = (os.name == "nt") if is_windows is None else is_windows
     cleaned_cmd = cmd.strip()
     cleaned_pat = pattern.strip()
+    has_chaining, segments = _scan_shell_command(cleaned_cmd, is_windows=windows)
     if cleaned_pat in ("*", "**"):
-        if allow_chaining:
-            return True
-        has_chaining, _ = _scan_shell_command(cleaned_cmd)
-        return not has_chaining
+        return True if allow_chaining else not has_chaining
 
-    has_chaining, segments = _scan_shell_command(cleaned_cmd)
+    def _match(text: str, pat: str) -> bool:
+        if windows:
+            return fnmatch.fnmatchcase(text.lower(), pat.lower())
+        return fnmatch.fnmatchcase(text, pat)
+
     if not allow_chaining:
         pattern_has_chain = any(tok in cleaned_pat for tok in _CHAIN_TOKENS)
         if has_chaining and not pattern_has_chain:
             return False
-        return fnmatch.fnmatchcase(cleaned_cmd, cleaned_pat)
+        return _match(cleaned_cmd, cleaned_pat)
 
-    if fnmatch.fnmatchcase(cleaned_cmd, cleaned_pat):
+    if _match(cleaned_cmd, cleaned_pat):
         return True
-    return any(fnmatch.fnmatchcase(seg, cleaned_pat) for seg in segments)
+    return any(_match(seg, cleaned_pat) for seg in segments)
 
 
 @dataclass(frozen=True)
@@ -363,6 +404,16 @@ def default_project_settings_path(workspace_dir: pathlib.Path | None = None) -> 
     return base / ".myhns" / "settings.json"
 
 
+def _clean_rule_token(token: str) -> str:
+    cleaned = token.strip().strip("\"'")
+    out: list[str] = []
+    for ch in cleaned:
+        if ch in _UNSAFE_SUGGEST_CHARS:
+            break
+        out.append(ch)
+    return "".join(out)
+
+
 def suggest_permission_rule(
     tool_name: str,
     args: Mapping[str, Any],
@@ -374,18 +425,26 @@ def suggest_permission_rule(
         cmd = str(args.get("cmd", "")).strip()
         if not cmd:
             return "bash(*)"
+        _, segments = _scan_shell_command(cmd)
+        first_seg = segments[0] if segments else cmd
         try:
-            tokens = shlex.split(cmd, posix=(os.name != "nt"))
+            tokens = shlex.split(first_seg, posix=(os.name != "nt"))
         except ValueError:
-            tokens = cmd.split()
+            tokens = first_seg.split()
         if not tokens:
             return "bash(*)"
-        head = tokens[0].strip("\"'")
-        head_base = pathlib.Path(head).name.lower()
+        head = _clean_rule_token(tokens[0])
+        if not head:
+            return "bash(*)"
+        head_base = pathlib.Path(head).stem.lower()
         if head_base in ("python", "python3", "py") and len(tokens) >= 3 and tokens[1] == "-m":
-            return f"bash({head} -m {tokens[2]}*)"
-        if head_base in _TWO_TOKEN_COMMANDS and len(tokens) >= 2 and not tokens[1].startswith("-"):
-            return f"bash({head} {tokens[1]}*)"
+            mod = _clean_rule_token(tokens[2])
+            if mod and not mod.startswith("-"):
+                return f"bash({head} -m {mod}*)"
+        if head_base in _TWO_TOKEN_COMMANDS and len(tokens) >= 2:
+            sub = _clean_rule_token(tokens[1])
+            if sub and not sub.startswith("-"):
+                return f"bash({head} {sub}*)"
         return f"bash({head}*)"
 
     if tool_name in PATH_TOOLS:
@@ -411,6 +470,7 @@ class PermissionManager:
         project_settings_path: pathlib.Path | None = None,
         errors: Sequence[str] = (),
         loaded_sources: Sequence[tuple[str, pathlib.Path]] = (),
+        _parent: PermissionManager | None = None,
     ) -> None:
         self.mode: ApprovalMode = _normalize_approval_mode(mode)
         self.mode_source: str = mode_source
@@ -431,6 +491,7 @@ class PermissionManager:
         )
         self.errors: list[str] = list(errors)
         self.loaded_sources: list[tuple[str, pathlib.Path]] = list(loaded_sources)
+        self._parent: PermissionManager | None = _parent
 
     def _ordered_rules(self, effect: PermissionEffect) -> list[PermissionRule]:
         matching = [r for r in self.rules if r.effect is effect]
@@ -595,13 +656,22 @@ class PermissionManager:
                 pass
             raise
 
-        if not any(
-            existing.effect is rule.effect
-            and existing.raw == rule.raw
-            and existing.source == rule.source
-            for existing in self.rules
-        ):
-            self.rules.append(rule)
+        seen = {id(self)}
+        targets: list[PermissionManager] = [self]
+        ancestor = self._parent
+        while ancestor is not None and id(ancestor) not in seen:
+            seen.add(id(ancestor))
+            targets.append(ancestor)
+            ancestor = ancestor._parent
+
+        for mgr in targets:
+            if not any(
+                existing.effect is rule.effect
+                and existing.raw == rule.raw
+                and existing.source == rule.source
+                for existing in mgr.rules
+            ):
+                mgr.rules.append(rule)
         return target_path
 
     def clone_for_workspace(self, workspace_dir: pathlib.Path | None) -> PermissionManager:
@@ -616,6 +686,7 @@ class PermissionManager:
             project_settings_path=self.project_settings_path,
             errors=self.errors,
             loaded_sources=self.loaded_sources,
+            _parent=self,
         )
 
     def format_summary(self) -> list[str]:

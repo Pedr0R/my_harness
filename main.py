@@ -394,6 +394,7 @@ def create_approval_prompt(
     import asyncio
 
     active_lock = lock if lock is not None else asyncio.Lock()
+    active_permission_manager = permission_manager
 
     async def _prompt(tool_name: str, args: dict[str, Any]) -> ApprovalDecision:
         rich = ui is not None and ui.rich
@@ -462,13 +463,21 @@ def create_approval_prompt(
                     return decision
                 print("Resposta inválida. Digite 's' (sim), 'n' (não) ou 'a' (aprovar todas na sessão).")
 
-    _prompt.for_agent = lambda child_name: create_approval_prompt(  # type: ignore[attr-defined]
-        lock=active_lock,
-        agent_name=child_name,
-        ui=ui,
-        spinner=spinner,
-        permission_manager=permission_manager,
-    )
+    def _for_agent(
+        child_name: str,
+        permission_manager: PermissionManager | None = None,
+    ) -> Any:
+        return create_approval_prompt(
+            lock=active_lock,
+            agent_name=child_name,
+            ui=ui,
+            spinner=spinner,
+            permission_manager=(
+                permission_manager if permission_manager is not None else active_permission_manager
+            ),
+        )
+
+    _prompt.for_agent = _for_agent  # type: ignore[attr-defined]
     _prompt.lock = active_lock  # type: ignore[attr-defined]
     return _prompt
 
@@ -1028,9 +1037,10 @@ async def terminal_chat(
         project_settings_path=project_settings_path,
     )
     for perm_error in permission_manager.errors:
-        print(f"[Aviso de permissões]: {perm_error}", file=sys.stderr)
         if ui.rich:
             ui.write(ui.status("warn", perm_error))
+        else:
+            print(f"[Aviso de permissões]: {perm_error}", file=sys.stderr)
 
     provider_kwargs: dict[str, Any] = {"model": model_name} if model_name else {}
     provider = _attr("get_provider")(provider_name, **provider_kwargs)

@@ -213,11 +213,31 @@ class Agent:
         )
         child_guardrails = clone_guardrails(self.guardrails, root_dir=target_workspace)
 
+        child_permission_manager = (
+            self.permission_manager.clone_for_workspace(target_workspace)
+            if self.permission_manager is not None
+            else None
+        )
+
         if approval_callback is not None:
             child_approval_cb: ApprovalCallback | None = approval_callback
         else:
             for_agent = getattr(self.approval_callback, "for_agent", None)
-            child_approval_cb = for_agent(name) if callable(for_agent) else self.approval_callback
+            if callable(for_agent):
+                try:
+                    sig = inspect.signature(for_agent)
+                    accepts_pm = "permission_manager" in sig.parameters or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_pm = False
+                child_approval_cb = (
+                    for_agent(name, permission_manager=child_permission_manager)
+                    if accepts_pm
+                    else for_agent(name)
+                )
+            else:
+                child_approval_cb = self.approval_callback
 
         child_tools = build_tools(target_workspace) if tools is None else dict(tools)
         child_schemas = list(self.tool_schemas) if tool_schemas is None else list(tool_schemas)
@@ -237,11 +257,7 @@ class Agent:
             auto_approve=self.auto_approve if auto_approve is None else auto_approve,
             require_approval=set(self.require_approval),
             approval_callback=child_approval_cb,
-            permission_manager=(
-                self.permission_manager.clone_for_workspace(target_workspace)
-                if self.permission_manager is not None
-                else None
-            ),
+            permission_manager=child_permission_manager,
             depth=self.depth + 1,
             max_depth=self.max_depth,
             parent=self,

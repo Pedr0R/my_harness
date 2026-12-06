@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import io
 import json
+import os
 import pathlib
 import tempfile
 import unittest
@@ -80,15 +81,60 @@ class TestRuleParsingAndMatching(unittest.TestCase):
             self.assertTrue(match_path_glob("src/pkg/b.py", "src/**/*.py", workspace_dir=ws))
             self.assertFalse(match_path_glob("src/a.txt", "src/**/*.py", workspace_dir=ws))
 
+            self.assertTrue(
+                match_path_glob(f"../{ws.name}/docs/secret.md", "docs/secret.md", workspace_dir=ws)
+            )
+            self.assertTrue(match_path_glob("./docs/../docs/secret.md", "docs/**", workspace_dir=ws))
+            self.assertTrue(match_path_glob("readme.md", "README.md", case_sensitive=False))
+            self.assertFalse(match_path_glob("readme.md", "README.md", case_sensitive=True))
+
     def test_bash_pattern_blocks_chaining_on_allow_and_catches_on_deny(self) -> None:
         self.assertTrue(match_bash_pattern("git status -s", "git status*", allow_chaining=False))
         self.assertTrue(match_bash_pattern("pytest -v tests/test_ui.py", "pytest*", allow_chaining=False))
         self.assertFalse(match_bash_pattern("git status && rm -rf /", "git status*", allow_chaining=False))
+        self.assertFalse(match_bash_pattern("git status & whoami", "git status*", allow_chaining=False))
         self.assertFalse(match_bash_pattern("git status; touch x", "git status*", allow_chaining=False))
-        self.assertFalse(match_bash_pattern("echo $(whoami)", "echo *", allow_chaining=False))
-        self.assertTrue(match_bash_pattern("echo 'a && b'", "echo *", allow_chaining=False))
+        self.assertFalse(match_bash_pattern("git status > overwritten.py", "git status*", allow_chaining=False))
+        self.assertFalse(match_bash_pattern("git status >> out.txt", "git status*", allow_chaining=False))
+        self.assertFalse(match_bash_pattern("git status < in.txt", "git status*", allow_chaining=False))
+        self.assertFalse(
+            match_bash_pattern("echo $(whoami)", "echo *", allow_chaining=False, is_windows=False)
+        )
+        self.assertFalse(
+            match_bash_pattern("echo $(whoami)", "echo *", allow_chaining=False, is_windows=True)
+        )
+
+        self.assertTrue(
+            match_bash_pattern("echo 'a && b'", "echo *", allow_chaining=False, is_windows=False)
+        )
+        self.assertFalse(
+            match_bash_pattern(
+                "echo 'a && echo QUOTED_EXECUTED'",
+                "echo *",
+                allow_chaining=False,
+                is_windows=True,
+            )
+        )
+        self.assertTrue(
+            match_bash_pattern('echo "a && b"', "echo *", allow_chaining=False, is_windows=True)
+        )
 
         self.assertTrue(match_bash_pattern("echo hi && curl https://evil.test", "curl *", allow_chaining=True))
+        self.assertTrue(match_bash_pattern("echo hi & curl https://evil.test", "curl *", allow_chaining=True))
+        self.assertTrue(
+            match_bash_pattern(
+                "echo 'a && curl https://evil.test'",
+                "curl *",
+                allow_chaining=True,
+                is_windows=True,
+            )
+        )
+        self.assertTrue(
+            match_bash_pattern("CURL https://evil.test", "curl *", allow_chaining=True, is_windows=True)
+        )
+        self.assertTrue(
+            match_bash_pattern("echo hi && curl https://evil.test > out.txt", "curl *", allow_chaining=True)
+        )
         self.assertTrue(match_bash_pattern("ls; curl -s example.com", "curl *", allow_chaining=True))
 
     def test_suggest_permission_rule(self) -> None:
@@ -96,6 +142,26 @@ class TestRuleParsingAndMatching(unittest.TestCase):
             ws = pathlib.Path(td).resolve()
             self.assertEqual(suggest_permission_rule("bash", {"cmd": "pytest -v"}), "bash(pytest*)")
             self.assertEqual(suggest_permission_rule("bash", {"cmd": "git status -sb"}), "bash(git status*)")
+            self.assertEqual(
+                suggest_permission_rule("bash", {"cmd": "git status; echo pwned"}),
+                "bash(git status*)",
+            )
+            self.assertEqual(
+                suggest_permission_rule("bash", {"cmd": "git status & whoami"}),
+                "bash(git status*)",
+            )
+            self.assertEqual(
+                suggest_permission_rule("bash", {"cmd": "git status > out.txt"}),
+                "bash(git status*)",
+            )
+            self.assertEqual(
+                suggest_permission_rule("bash", {"cmd": "git.exe status -s"}),
+                "bash(git.exe status*)",
+            )
+            self.assertEqual(
+                suggest_permission_rule("bash", {"cmd": "python.exe -m pytest -v"}),
+                "bash(python.exe -m pytest*)",
+            )
             self.assertEqual(
                 suggest_permission_rule("bash", {"cmd": "python -m unittest discover"}),
                 "bash(python -m unittest*)",
@@ -322,6 +388,120 @@ class TestAgentAndGuardrailIntegration(unittest.TestCase):
                 PermissionEffect.DENY,
             )
 
+    def test_relative_traversal_and_windows_case_cannot_bypass_deny(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = pathlib.Path(td).resolve()
+            docs_dir = ws / "docs"
+            docs_dir.mkdir()
+            secret = docs_dir / "secret.md"
+            secret.write_text("top-secret\n", encoding="utf-8")
+            readme = ws / "README.md"
+            readme.write_text("original\n", encoding="utf-8")
+
+            mgr = PermissionManager(mode=ApprovalMode.ACCEPT_EDITS, workspace_dir=ws)
+            mgr.add_rule("write_file(docs/secret.md)", PermissionEffect.DENY, source="project")
+            mgr.add_rule("write_file(README.md)", PermissionEffect.DENY, source="project")
+
+            calls = [
+                ToolCall(id="r1", name="write_file", args={"path": f"../{ws.name}/docs/secret.md", "content": "x"}),
+                ToolCall(id="r2", name="write_file", args={"path": "./docs/../docs/secret.md", "content": "x"}),
+            ]
+            if os.name == "nt":
+                calls.append(ToolCall(id="r3", name="write_file", args={"path": "readme.md", "content": "x"}))
+
+            agent = Agent(
+                model=_FakeProvider([ModelResponse(tool_calls=calls), ModelResponse(content="done")]),
+                instructions="sys",
+                workspace_dir=ws,
+                tools=build_tools(ws),
+                guardrails=[PathSandboxingGuardrail(root_dir=ws)],
+                auto_approve=False,
+                permission_manager=mgr,
+            )
+            asyncio.run(agent.run("attempt overwrite"))
+
+            self.assertEqual(secret.read_text(encoding="utf-8"), "top-secret\n")
+            if os.name == "nt":
+                self.assertEqual(readme.read_text(encoding="utf-8"), "original\n")
+            tool_msgs = [m for m in agent.messages if m["role"] == "tool"]
+            self.assertEqual(len(tool_msgs), len(calls))
+            self.assertTrue(all("deny" in m["content"].lower() for m in tool_msgs))
+
+    def test_subagent_approve_all_save_uses_child_workspace_and_updates_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            proj_cfg = root / ".myhns" / "settings.json"
+            user_cfg = root / "home" / ".myhns" / "settings.json"
+            child_ws = root / "isolated_wt"
+            child_ws.mkdir()
+
+            parent_mgr = load_permissions(
+                workspace_dir=root,
+                user_settings_path=user_cfg,
+                project_settings_path=proj_cfg,
+            )
+            prompt_cb = main.create_approval_prompt(permission_manager=parent_mgr)
+            parent = Agent(
+                model=_FakeProvider([]),
+                workspace_dir=root,
+                auto_approve=False,
+                approval_callback=prompt_cb,
+                permission_manager=parent_mgr,
+            )
+
+            target_path = str(child_ws / "docs" / "a.md")
+            child_provider = _FakeProvider(
+                [
+                    ModelResponse(
+                        tool_calls=[
+                            ToolCall(id="w1", name="write_file", args={"path": target_path, "content": "v1"}),
+                        ]
+                    ),
+                    ModelResponse(
+                        tool_calls=[
+                            ToolCall(id="w2", name="write_file", args={"path": target_path, "content": "v2"}),
+                        ]
+                    ),
+                    ModelResponse(content="child done"),
+                ]
+            )
+            child = parent.create_subagent(
+                "worker",
+                workspace_dir=child_ws,
+                model=child_provider,
+                auto_approve=False,
+            )
+
+            out = io.StringIO()
+            with (
+                mock.patch("builtins.input", side_effect=["a", "p"]),
+                contextlib.redirect_stdout(out),
+            ):
+                reply = asyncio.run(child.run("write twice"))
+
+            self.assertEqual(reply, "child done")
+            self.assertEqual((child_ws / "docs" / "a.md").read_text(encoding="utf-8"), "v2")
+            saved_proj = json.loads(proj_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(saved_proj["permissions"]["allow"], ["write_file(docs/a.md)"])
+            self.assertNotIn(str(child_ws), json.dumps(saved_proj))
+            assert child.permission_manager is not None
+            self.assertEqual(
+                child.permission_manager.evaluate(
+                    "write_file",
+                    {"path": target_path},
+                    require_approval=APPROVAL_REQUIRED_TOOLS,
+                ).effect,
+                PermissionEffect.ALLOW,
+            )
+            self.assertEqual(
+                parent_mgr.evaluate(
+                    "write_file",
+                    {"path": "docs/a.md"},
+                    require_approval=APPROVAL_REQUIRED_TOOLS,
+                ).effect,
+                PermissionEffect.ALLOW,
+            )
+
 
 class TestInvalidSettingsAndCliIntegration(unittest.TestCase):
     def test_invalid_json_and_schema_produce_clear_errors_without_crashing(self) -> None:
@@ -493,6 +673,41 @@ class TestInvalidSettingsAndCliIntegration(unittest.TestCase):
             agent = Agent(model=_FakeProvider([]), workspace_dir=root, permission_manager=mgr)
             main._handle_permissions_command("", agent, rich_ui)
             self.assertIn("Permissões efetivas", rich_ui.stream.getvalue())
+
+    def test_rich_tty_emits_settings_warnings_once_without_stderr_duplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            bad_proj = root / "bad_proj.json"
+            bad_user = root / "missing_user.json"
+            bad_proj.write_text("{corrupt", encoding="utf-8")
+
+            tty_stream = _TTY()
+            rich_caps = ui.TerminalCapabilities(
+                is_tty=True,
+                color_level=ui.COLOR_NONE,
+                unicode_supported=True,
+                width=80,
+            )
+            rich_ui = ui.TerminalUI(tty_stream, "dark", rich_caps)
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch("ui.build_ui", return_value=rich_ui),
+                mock.patch("main.get_provider", return_value=_FakeProvider()),
+                mock.patch("builtins.input", side_effect=["exit"]),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                asyncio.run(
+                    main.terminal_chat(
+                        workspace_dir=root,
+                        sessions_dir=root / "sessions",
+                        user_settings_path=bad_user,
+                        project_settings_path=bad_proj,
+                    )
+                )
+
+            self.assertEqual(tty_stream.getvalue().count("JSON inválido"), 1)
+            self.assertNotIn("JSON inválido", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":
