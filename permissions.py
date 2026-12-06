@@ -130,10 +130,11 @@ def _normalize_path_for_glob(
     workspace_dir: pathlib.Path | None = None,
 ) -> str:
     raw = path_str.strip()
+    posix = raw.replace("\\", "/")
     if workspace_dir is not None:
         try:
             ws_resolved = pathlib.Path(workspace_dir).resolve()
-            candidate = pathlib.Path(raw)
+            candidate = pathlib.Path(posix)
             resolved = candidate.resolve() if candidate.is_absolute() else (ws_resolved / candidate).resolve()
             rel = resolved.relative_to(ws_resolved)
             rel_posix = rel.as_posix()
@@ -141,7 +142,6 @@ def _normalize_path_for_glob(
         except (OSError, ValueError):
             pass
 
-    posix = raw.replace("\\", "/")
     is_abs = posix.startswith("/") or (len(posix) >= 2 and posix[1] == ":" and posix[0].isalpha())
     if is_abs:
         return posixpath.normpath(posix)
