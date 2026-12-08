@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 import contextlib
 import io
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -837,6 +838,568 @@ class TestHeadlessReplayAndSubprocess(unittest.TestCase):
             payload = json.loads(proc.stdout.decode("utf-8").strip())
             self.assertEqual(payload["result"], "Arquivo notes.txt criado e validado.")
             self.assertEqual((root / "notes.txt").read_text(encoding="utf-8"), "offline replay ok\n")
+
+
+class TestHeadlessPermissions(unittest.TestCase):
+    def test_project_settings_allow_rule_without_auto_approve(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            sessions_dir = root / "sessions"
+            proj_cfg = root / ".myhns" / "settings.json"
+            proj_cfg.parent.mkdir(parents=True, exist_ok=True)
+            proj_cfg.write_text(
+                json.dumps({"permissions": {"allow": ["write_file(docs/**)"]}}),
+                encoding="utf-8",
+            )
+            missing_user = root / "missing_user.json"
+
+            p_ok = _FakeProvider(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="w_ok",
+                                name="write_file",
+                                args={"path": "docs/ok.md", "content": "permitido\n"},
+                            )
+                        ],
+                    ),
+                    ModelResponse(content="Criado docs/ok.md."),
+                ]
+            )
+            with mock.patch("builtins.input", side_effect=AssertionError("input() must never be called")):
+                res_ok = asyncio.run(
+                    headless.run_headless(
+                        "Crie docs/ok.md",
+                        output_format="json",
+                        sessions_dir=sessions_dir,
+                        workspace_dir=root,
+                        provider=p_ok,
+                        auto_approve=False,
+                        checkpointing=False,
+                        user_settings_path=missing_user,
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                    )
+                )
+            self.assertEqual(res_ok.exit_code, 0)
+            self.assertEqual((root / "docs" / "ok.md").read_text(encoding="utf-8"), "permitido\n")
+
+            p_blocked = _FakeProvider(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="w_no",
+                                name="write_file",
+                                args={"path": "src/nope.py", "content": "x = 1\n"},
+                            )
+                        ],
+                    ),
+                    ModelResponse(content="Bloqueado fora de docs/."),
+                ]
+            )
+            with mock.patch("builtins.input", side_effect=AssertionError("input() must never be called")):
+                res_blocked = asyncio.run(
+                    headless.run_headless(
+                        "Crie src/nope.py",
+                        output_format="json",
+                        sessions_dir=sessions_dir,
+                        workspace_dir=root,
+                        provider=p_blocked,
+                        auto_approve=False,
+                        checkpointing=False,
+                        user_settings_path=missing_user,
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                    )
+                )
+            self.assertEqual(res_blocked.exit_code, 3)
+            self.assertFalse((root / "src" / "nope.py").exists())
+
+    def test_approval_mode_accept_edits_allows_edits_and_refuses_bash(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            sessions_dir = root / "sessions"
+            missing_user = root / "missing_user.json"
+            patch_text = "--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+via_patch\n"
+
+            p_edits = _FakeProvider(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="w1",
+                                name="write_file",
+                                args={"path": "a.txt", "content": "written\n"},
+                            ),
+                            ToolCall(
+                                id="p1",
+                                name="apply_patch",
+                                args={"patch": patch_text},
+                            ),
+                        ],
+                    ),
+                    ModelResponse(content="Edits concluídos."),
+                ]
+            )
+            res_edits = asyncio.run(
+                headless.run_headless(
+                    "Edite arquivos",
+                    output_format="json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=p_edits,
+                    approval_mode="acceptEdits",
+                    checkpointing=False,
+                    user_settings_path=missing_user,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res_edits.exit_code, 0)
+            self.assertEqual((root / "a.txt").read_text(encoding="utf-8"), "written\n")
+            self.assertEqual((root / "patched.txt").read_text(encoding="utf-8"), "via_patch\n")
+
+            p_bash = _FakeProvider(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=[ToolCall(id="b1", name="bash", args={"cmd": "echo hi"})],
+                    ),
+                    ModelResponse(content="Bash recusado."),
+                ]
+            )
+            res_bash = asyncio.run(
+                headless.run_headless(
+                    "Rode bash",
+                    output_format="json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=p_bash,
+                    approval_mode="acceptEdits",
+                    checkpointing=False,
+                    user_settings_path=missing_user,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res_bash.exit_code, 3)
+            self.assertIn("bash", res_bash.error or "")
+
+    def test_approval_mode_plan_allows_read_only_and_denies_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            sessions_dir = root / "sessions"
+            missing_user = root / "missing_user.json"
+            (root / "readme.txt").write_text("conteudo\n", encoding="utf-8")
+
+            p_read = _FakeProvider(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=[ToolCall(id="r1", name="read_file", args={"path": "readme.txt"})],
+                    ),
+                    ModelResponse(content="Lido."),
+                ]
+            )
+            res_read = asyncio.run(
+                headless.run_headless(
+                    "Leia readme.txt",
+                    output_format="json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=p_read,
+                    approval_mode="plan",
+                    checkpointing=False,
+                    user_settings_path=missing_user,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res_read.exit_code, 0)
+
+            p_write = _FakeProvider(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="w1",
+                                name="write_file",
+                                args={"path": "blocked.txt", "content": "no\n"},
+                            )
+                        ],
+                    ),
+                    ModelResponse(content="Modo plan bloqueou."),
+                ]
+            )
+            res_write = asyncio.run(
+                headless.run_headless(
+                    "Escreva blocked.txt",
+                    output_format="json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=p_write,
+                    approval_mode="plan",
+                    checkpointing=False,
+                    user_settings_path=missing_user,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res_write.exit_code, 3)
+            self.assertFalse((root / "blocked.txt").exists())
+            self.assertIn("write_file", res_write.error or "")
+            self.assertIn("política de permissão", res_write.error or "")
+
+    def test_deny_and_ask_override_auto_approve_including_subagent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            sessions_dir = root / "sessions"
+            missing_user = root / "missing_user.json"
+
+            p_deny = _FakeProvider(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="w_deny",
+                                name="write_file",
+                                args={"path": "secret.txt", "content": "bad\n"},
+                            )
+                        ],
+                    ),
+                    ModelResponse(content="Negado."),
+                ]
+            )
+            res_deny = asyncio.run(
+                headless.run_headless(
+                    "Escreva secret.txt",
+                    output_format="json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=p_deny,
+                    auto_approve=True,
+                    deny_rules=["write_file(secret.txt)"],
+                    checkpointing=False,
+                    user_settings_path=missing_user,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res_deny.exit_code, 3)
+            self.assertFalse((root / "secret.txt").exists())
+            self.assertIn("política de permissão", res_deny.error or "")
+
+            p_ask = _FakeProvider(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="w_ask",
+                                name="write_file",
+                                args={"path": "careful.txt", "content": "ask\n"},
+                            )
+                        ],
+                    ),
+                    ModelResponse(content="Precisa confirmar."),
+                ]
+            )
+            res_ask = asyncio.run(
+                headless.run_headless(
+                    "Escreva careful.txt",
+                    output_format="json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=p_ask,
+                    auto_approve=True,
+                    ask_rules=["write_file(careful.txt)"],
+                    checkpointing=False,
+                    user_settings_path=missing_user,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res_ask.exit_code, 3)
+            self.assertFalse((root / "careful.txt").exists())
+            self.assertIn("falta de aprovação", res_ask.error or "")
+
+            # Subagent inheriting permission_manager also reports DENY into exit code 3
+            p_sub_deny = _FakeProvider(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="sub1",
+                                name="spawn_subagent",
+                                args={"task": "escrever secret", "name": "worker"},
+                            )
+                        ],
+                    ),
+                    ModelResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="sw1",
+                                name="write_file",
+                                args={"path": "secret.txt", "content": "bad\n"},
+                            )
+                        ],
+                    ),
+                    ModelResponse(content="sub bloqueado"),
+                    ModelResponse(content="pai concluído"),
+                ]
+            )
+            res_sub_deny = asyncio.run(
+                headless.run_headless(
+                    "Delegue secret.txt",
+                    output_format="json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=p_sub_deny,
+                    auto_approve=True,
+                    deny_rules=["write_file(secret.txt)"],
+                    checkpointing=False,
+                    user_settings_path=missing_user,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res_sub_deny.exit_code, 3)
+            self.assertFalse((root / "secret.txt").exists())
+            self.assertIn("política de permissão", res_sub_deny.error or "")
+
+    def test_precedence_cli_overrides_project_overrides_user(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            sessions_dir = root / "sessions"
+            user_cfg = root / "user_settings.json"
+            proj_cfg = root / ".myhns" / "settings.json"
+            proj_cfg.parent.mkdir(parents=True, exist_ok=True)
+
+            user_cfg.write_text(
+                json.dumps({"approval_mode": "auto", "permissions": {"allow": ["write_file(user.txt)"]}}),
+                encoding="utf-8",
+            )
+            proj_cfg.write_text(
+                json.dumps({"approval_mode": "default", "permissions": {"allow": ["write_file(proj.txt)"]}}),
+                encoding="utf-8",
+            )
+
+            # Project default overrides user auto -> other.txt must be refused
+            p_proj = _FakeProvider(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="w_other",
+                                name="write_file",
+                                args={"path": "other.txt", "content": "no\n"},
+                            )
+                        ],
+                    ),
+                    ModelResponse(content="Recusado pelo projeto."),
+                ]
+            )
+            res_proj = asyncio.run(
+                headless.run_headless(
+                    "Escreva other.txt",
+                    output_format="json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=p_proj,
+                    checkpointing=False,
+                    user_settings_path=user_cfg,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res_proj.exit_code, 3)
+            self.assertFalse((root / "other.txt").exists())
+
+            # CLI deny overrides project allow; CLI allow allows extra.txt under default mode
+            p_cli = _FakeProvider(
+                [
+                    ModelResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="w_extra",
+                                name="write_file",
+                                args={"path": "extra.txt", "content": "cli ok\n"},
+                            ),
+                            ToolCall(
+                                id="w_proj",
+                                name="write_file",
+                                args={"path": "proj.txt", "content": "blocked\n"},
+                            ),
+                        ],
+                    ),
+                    ModelResponse(content="Parcial."),
+                ]
+            )
+            res_cli = asyncio.run(
+                headless.run_headless(
+                    "Escreva extra e proj",
+                    output_format="json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=p_cli,
+                    approval_mode="default",
+                    allow_rules=["write_file(extra.txt)"],
+                    deny_rules=["write_file(proj.txt)"],
+                    checkpointing=False,
+                    user_settings_path=user_cfg,
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                )
+            )
+            self.assertEqual(res_cli.exit_code, 3)
+            self.assertEqual((root / "extra.txt").read_text(encoding="utf-8"), "cli ok\n")
+            self.assertFalse((root / "proj.txt").exists())
+
+    def test_corrupt_settings_warns_only_on_stderr_preserving_json_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            sessions_dir = root / "sessions"
+            proj_cfg = root / ".myhns" / "settings.json"
+            proj_cfg.parent.mkdir(parents=True, exist_ok=True)
+            proj_cfg.write_text("{corrupt json", encoding="utf-8")
+
+            out = io.StringIO()
+            err = io.StringIO()
+            res = asyncio.run(
+                headless.run_headless(
+                    "Responda ok",
+                    output_format="json",
+                    sessions_dir=sessions_dir,
+                    workspace_dir=root,
+                    provider=_FakeProvider([ModelResponse(content="ok")]),
+                    checkpointing=False,
+                    user_settings_path=root / "missing_user.json",
+                    stdout=out,
+                    stderr=err,
+                )
+            )
+            self.assertEqual(res.exit_code, 0)
+            self.assertIn("[Aviso de permissões]:", err.getvalue())
+            payload = json.loads(out.getvalue().strip())
+            self.assertEqual(payload["result"], "ok")
+
+    def test_cli_subprocess_wires_allow_and_deny_flags_in_headless_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            sessions_dir = root / "sessions"
+            isolated_env = {**os.environ, "HOME": str(root), "USERPROFILE": str(root)}
+
+            proc_allow = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "main.py"),
+                    "-C",
+                    str(root),
+                    "--sessions-dir",
+                    str(sessions_dir),
+                    "--no-checkpoint",
+                    "--provider",
+                    "replay",
+                    "--model",
+                    str(FIXTURE_PATH),
+                    "--allow",
+                    "write_file(notes.txt)",
+                    "--output-format",
+                    "json",
+                    "-p",
+                    "Crie notes.txt e confirme o conteúdo.",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=isolated_env,
+                cwd=REPO_ROOT,
+                timeout=30,
+            )
+            self.assertEqual(proc_allow.returncode, 0, proc_allow.stderr)
+            payload_ok = json.loads(proc_allow.stdout.strip())
+            self.assertEqual(payload_ok["result"], "Arquivo notes.txt criado e validado.")
+            self.assertEqual((root / "notes.txt").read_text(encoding="utf-8"), "offline replay ok\n")
+
+            (root / "notes.txt").unlink()
+            deny_fixture = root / "deny_fixture.json"
+            deny_reason = "Bloqueado pela regra deny 'write_file(notes.txt)' (origem: cli)."
+            deny_tool_msg = (
+                "Ação recusada pelo usuário: a execução da ferramenta 'write_file' não foi aprovada. "
+                f"Motivo: {deny_reason}. Ajuste seu plano ou pergunte ao usuário como prosseguir."
+            )
+            deny_fixture.write_text(
+                json.dumps(
+                    {
+                        "messages": [
+                            {"role": "system", "content": "sys"},
+                            {"role": "user", "content": "Crie notes.txt."},
+                            {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_write_1",
+                                        "name": "write_file",
+                                        "args": {"path": "notes.txt", "content": "nope\n"},
+                                    }
+                                ],
+                            },
+                            {
+                                "role": "tool",
+                                "tool_call_id": "call_write_1",
+                                "name": "write_file",
+                                "content": deny_tool_msg,
+                            },
+                            {"role": "assistant", "content": "Recusado.", "tool_calls": []},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proc_deny = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "main.py"),
+                    "-C",
+                    str(root),
+                    "--sessions-dir",
+                    str(sessions_dir),
+                    "--no-checkpoint",
+                    "--provider",
+                    "replay",
+                    "--model",
+                    str(deny_fixture),
+                    "--auto-approve",
+                    "--deny",
+                    "write_file(notes.txt)",
+                    "--output-format",
+                    "json",
+                    "-p",
+                    "Crie notes.txt.",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=isolated_env,
+                cwd=REPO_ROOT,
+                timeout=30,
+            )
+            self.assertEqual(proc_deny.returncode, 3, proc_deny.stderr)
+            self.assertFalse((root / "notes.txt").exists())
+            payload_deny = json.loads(proc_deny.stdout.strip())
+            self.assertIn("write_file", payload_deny["error"])
 
 
 if __name__ == "__main__":
