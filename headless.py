@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
 from datetime import datetime
@@ -21,6 +22,13 @@ from agent import (
     discover_context,
 )
 from guardrails import BaseGuardrail, GuardrailsConfig, build_guardrails, sanitize_with_guardrails
+from permissions import (
+    ApprovalMode,
+    PermissionEffect,
+    PermissionEvaluation,
+    PermissionManager,
+    load_permissions,
+)
 from providers import get_provider
 from session import (
     DEFAULT_SESSIONS_DIR,
@@ -203,6 +211,55 @@ def emit_headless_error(
     err_stream.flush()
 
 
+class _HeadlessPermissionManager(PermissionManager):
+    """Extensão de PermissionManager que registra bloqueios por política (deny/plan)."""
+
+    def __init__(
+        self,
+        *,
+        policy_denied: list[str],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._policy_denied = policy_denied
+
+    @classmethod
+    def from_manager(
+        cls,
+        base: PermissionManager,
+        policy_denied: list[str],
+    ) -> _HeadlessPermissionManager:
+        return cls(
+            policy_denied=policy_denied,
+            mode=base.mode,
+            mode_source=base.mode_source,
+            mode_origin_path=base.mode_origin_path,
+            rules=base.rules,
+            workspace_dir=base.workspace_dir,
+            user_settings_path=base.user_settings_path,
+            project_settings_path=base.project_settings_path,
+            errors=base.errors,
+            loaded_sources=base.loaded_sources,
+            _parent=base._parent,
+        )
+
+    def evaluate(
+        self,
+        tool_name: str,
+        args: Mapping[str, Any],
+        *,
+        require_approval: Sequence[str] | frozenset[str] | set[str] = (),
+    ) -> PermissionEvaluation:
+        result = super().evaluate(tool_name, args, require_approval=require_approval)
+        if result.effect is PermissionEffect.DENY:
+            self._policy_denied.append(tool_name)
+        return result
+
+    def clone_for_workspace(self, workspace_dir: pathlib.Path | None) -> _HeadlessPermissionManager:
+        cloned = super().clone_for_workspace(workspace_dir)
+        return type(self).from_manager(cloned, self._policy_denied)
+
+
 def _create_headless_approval_gate(denied_tools: list[str], agent_name: str | None = None) -> Any:
     """Recusa chamadas com efeito colateral sem consultar stdin no modo não interativo."""
 
@@ -259,6 +316,12 @@ async def run_headless(
     workspace_dir: str | pathlib.Path | None = None,
     max_turns: int | None = None,
     max_cost: float | None = None,
+    approval_mode: str | None = None,
+    allow_rules: list[str] | None = None,
+    deny_rules: list[str] | None = None,
+    ask_rules: list[str] | None = None,
+    user_settings_path: str | pathlib.Path | None = None,
+    project_settings_path: str | pathlib.Path | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
 ) -> HeadlessResult:
@@ -310,7 +373,25 @@ async def run_headless(
     )
     instructions = f"{base_instructions}\n\n{discovered_ctx}" if discovered_ctx else base_instructions
 
+    cli_mode = approval_mode if approval_mode is not None else ("auto" if auto_approve else None)
+    base_pm = load_permissions(
+        workspace_dir=active_work_dir,
+        cli_mode=cli_mode,
+        cli_allow=allow_rules,
+        cli_deny=deny_rules,
+        cli_ask=ask_rules,
+        user_settings_path=user_settings_path,
+        project_settings_path=project_settings_path,
+    )
+    for perm_error in base_pm.errors:
+        err_stream.write(f"[Aviso de permissões]: {perm_error}\n")
+        err_stream.flush()
+
     denied_tools: list[str] = []
+    policy_denied_tools: list[str] = []
+    permission_manager = _HeadlessPermissionManager.from_manager(base_pm, policy_denied_tools)
+    effective_auto_approve = permission_manager.mode is ApprovalMode.AUTO
+
     agent = Agent(
         name="SWE-Agent",
         model=active_provider,
@@ -320,8 +401,9 @@ async def run_headless(
         tool_schemas=list(TOOL_SCHEMAS),
         checkpointing=checkpointing,
         workspace_dir=active_work_dir,
-        auto_approve=auto_approve,
+        auto_approve=effective_auto_approve,
         approval_callback=_create_headless_approval_gate(denied_tools),
+        permission_manager=permission_manager,
     )
 
     sessions_path = pathlib.Path(sessions_dir)
@@ -507,9 +589,15 @@ async def run_headless(
     )
     persisted_file = persist_session()
 
-    if denied_tools:
-        unique_denied = ", ".join(dict.fromkeys(denied_tools))
-        err_msg = f"Ação recusada por falta de aprovação: {unique_denied}"
+    all_denied = list(dict.fromkeys([*policy_denied_tools, *denied_tools]))
+    if all_denied:
+        unique_denied = ", ".join(all_denied)
+        if denied_tools and policy_denied_tools:
+            err_msg = f"Ação recusada por falta de aprovação ou política de permissão: {unique_denied}"
+        elif policy_denied_tools:
+            err_msg = f"Ação recusada por política de permissão: {unique_denied}"
+        else:
+            err_msg = f"Ação recusada por falta de aprovação: {unique_denied}"
         exit_code = EXIT_APPROVAL_DENIED
     else:
         err_msg = None

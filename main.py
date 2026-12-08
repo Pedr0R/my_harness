@@ -1451,6 +1451,10 @@ def cli(argv: list[str] | None = None) -> int:
                     workspace_dir=work_dir,
                     max_turns=cli_args.max_turns,
                     max_cost=cli_args.max_cost,
+                    approval_mode=cli_args.approval_mode,
+                    allow_rules=cli_args.allow_rules,
+                    deny_rules=cli_args.deny_rules,
+                    ask_rules=cli_args.ask_rules,
                 )
             )
         except KeyboardInterrupt:
