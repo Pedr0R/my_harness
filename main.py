@@ -41,6 +41,11 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "PermissionManager": ("permissions", "PermissionManager"),
     "load_permissions": ("permissions", "load_permissions"),
     "suggest_permission_rule": ("permissions", "suggest_permission_rule"),
+    "ProviderInitError": ("runtime", "ProviderInitError"),
+    "RuntimeOptions": ("runtime", "RuntimeOptions"),
+    "apply_relative_budgets": ("runtime", "apply_relative_budgets"),
+    "bootstrap_runtime": ("runtime", "bootstrap_runtime"),
+    "validate_run_limits": ("runtime", "validate_run_limits"),
     "emit_headless_error": ("headless", "emit_headless_error"),
     "resolve_headless_prompt": ("headless", "resolve_headless_prompt"),
     "run_headless": ("headless", "run_headless"),
@@ -598,20 +603,10 @@ def build_guardrails_config(
     disabled_guardrails: list[str] | None = None,
     root_dir: pathlib.Path | None = None,
 ) -> GuardrailsConfig:
-    config = _attr("GuardrailsConfig").from_env()
-    if root_dir is not None:
-        config.root_dir = pathlib.Path(root_dir).resolve()
-    disabled = set(disabled_guardrails or [])
-    if "all" in disabled:
-        config.path_sandboxing = False
-        config.command_safety = False
-        config.secrets_redaction = False
-        config.loop_detection = False
-    else:
-        for name in disabled:
-            if hasattr(config, name):
-                setattr(config, name, False)
-    return config
+    return _attr("GuardrailsConfig").from_env_with_disabled(
+        disabled_guardrails,
+        root_dir=root_dir,
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1084,301 +1079,332 @@ async def terminal_chat(
     project_settings_path: str | pathlib.Path | None = None,
     max_turns: int | None = None,
     max_cost: float | None = None,
+    *,
+    provider: Any = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+    options: Any = None,
 ) -> dict[str, Any]:
     import asyncio
     import contextlib
     from datetime import datetime
 
-    ui_mod = _load_ui_module()
-    ui = ui_mod.build_ui(theme=theme, plain=plain)
-    spinner = ui_mod.Spinner(ui)
+    err_stream = sys.stderr if stderr is None else stderr
 
-    active_work_dir = (
-        pathlib.Path(workspace_dir).resolve()
-        if workspace_dir is not None
-        else pathlib.Path.cwd().resolve()
+    if options is None:
+        opts = _attr("RuntimeOptions")(
+            workspace_dir=workspace_dir,
+            provider_name=provider_name,
+            model_name=model_name,
+            provider=provider,
+            disabled_guardrails=disabled_guardrails,
+            checkpointing=checkpointing,
+            auto_approve=auto_approve,
+            approval_mode=approval_mode,
+            allow_rules=allow_rules,
+            deny_rules=deny_rules,
+            ask_rules=ask_rules,
+            user_settings_path=user_settings_path,
+            project_settings_path=project_settings_path,
+            session_id=session_id,
+            sessions_dir=sessions_dir,
+            max_turns=max_turns,
+            max_cost=max_cost,
+        )
+    else:
+        opts = options
+
+    eff_session_id = session_id if session_id is not None else opts.session_id
+    eff_sessions_dir = (
+        sessions_dir
+        if sessions_dir != DEFAULT_SESSIONS_DIR
+        else (opts.sessions_dir if opts.sessions_dir is not None else DEFAULT_SESSIONS_DIR)
     )
-    perm_mod = _load_permissions_module()
-    cli_mode = approval_mode if approval_mode is not None else ("auto" if auto_approve else None)
-    permission_manager = perm_mod.load_permissions(
-        workspace_dir=active_work_dir,
-        cli_mode=cli_mode,
-        cli_allow=allow_rules,
-        cli_deny=deny_rules,
-        cli_ask=ask_rules,
-        user_settings_path=user_settings_path,
-        project_settings_path=project_settings_path,
-    )
-    for perm_error in permission_manager.errors:
-        if ui.rich:
-            ui.write(ui.status("warn", perm_error))
+    eff_checkpointing = opts.checkpointing
+    eff_max_turns = max_turns if max_turns is not None else opts.max_turns
+    eff_max_cost = max_cost if max_cost is not None else opts.max_cost
+
+    with contextlib.ExitStack() as stack:
+        if stdout is not None:
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+        if stderr is not None:
+            stack.enter_context(contextlib.redirect_stderr(stderr))
+
+        ui_mod = _load_ui_module()
+        ui = ui_mod.build_ui(stream=stdout, theme=theme, plain=plain)
+        spinner = ui_mod.Spinner(ui)
+        approval_lock = asyncio.Lock()
+
+        try:
+            assembled = _attr("bootstrap_runtime")(
+                opts,
+                agent_name="SWE-Agent",
+                approval_callback_factory=lambda pm: create_approval_prompt(
+                    lock=approval_lock,
+                    ui=ui,
+                    spinner=spinner,
+                    permission_manager=pm,
+                ),
+                provider_factory=_attr("get_provider"),
+                agent_cls=_attr("Agent"),
+            )
+        except _attr("ProviderInitError") as exc:
+            raise (exc.__cause__ or exc) from None
+
+        active_work_dir = assembled.workspace_dir
+        agent = assembled.agent
+        default_turns = agent.max_turns
+        default_cost = agent.max_cost
+
+        for perm_error in assembled.permission_errors:
+            if ui.rich:
+                ui.write(ui.status("warn", perm_error))
+            else:
+                print(f"[Aviso de permissões]: {perm_error}", file=err_stream)
+
+        if not eff_checkpointing:
+            checkpoint_status = "desabilitado (--no-checkpoint)"
+        elif _attr("_find_git_repo")(active_work_dir) is not None:
+            checkpoint_status = "ativo"
         else:
-            print(f"[Aviso de permissões]: {perm_error}", file=sys.stderr)
+            checkpoint_status = "indisponível (diretório não-Git)"
 
-    provider_kwargs: dict[str, Any] = {"model": model_name} if model_name else {}
-    provider = _attr("get_provider")(provider_name, **provider_kwargs)
-    guardrails_config = build_guardrails_config(disabled_guardrails, root_dir=active_work_dir)
-    discovered_ctx = _attr("discover_context")(active_work_dir)
-    base_instructions = (
-        "Você é um assistente de engenharia de software conciso e prestativo. "
-        f"Mantenha o contexto das mensagens anteriores.\nWorkspace ativo: {active_work_dir}"
-    )
-    instructions = f"{base_instructions}\n\n{discovered_ctx}" if discovered_ctx else base_instructions
-    approval_lock = asyncio.Lock()
-    effective_auto_approve = permission_manager.mode is perm_mod.ApprovalMode.AUTO
-    agent_kwargs: dict[str, Any] = {}
-    if max_turns is not None:
-        agent_kwargs["max_turns"] = max_turns
-    if max_cost is not None:
-        agent_kwargs["max_cost"] = max_cost
-    agent = _attr("Agent")(
-        name="SWE-Agent",
-        model=provider,
-        instructions=instructions,
-        guardrails=_attr("build_guardrails")(guardrails_config),
-        tools=_attr("build_tools")(active_work_dir),
-        tool_schemas=_attr("TOOL_SCHEMAS"),
-        checkpointing=checkpointing,
-        workspace_dir=active_work_dir,
-        auto_approve=effective_auto_approve,
-        approval_callback=create_approval_prompt(
-            lock=approval_lock,
+        sessions_path = pathlib.Path(eff_sessions_dir)
+        resumed = False
+
+        if eff_session_id is not None:
+            try:
+                validated_id, current_file = resolve_session_target(sessions_path, eff_session_id)
+                loaded = agent.load_from_file(current_file)
+                session_data = _restore_session_data(loaded, fallback_id=validated_id)
+                resumed = True
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"Erro ao carregar sessão '{eff_session_id}': {exc}", file=err_stream)
+                raise SystemExit(1) from exc
+        else:
+            new_id = generate_session_id(sessions_path)
+            now_iso = datetime.now().isoformat()
+            _, current_file = resolve_session_path(sessions_path, new_id)
+            session_data = {
+                "session_id": new_id,
+                "started_at": now_iso,
+                "updated_at": now_iso,
+                "history": [],
+            }
+
+        _attr("apply_relative_budgets")(
+            agent,
+            max_turns=eff_max_turns,
+            max_cost=eff_max_cost,
+            default_turns=default_turns,
+            default_cost=default_cost,
+        )
+
+        persisted_file: pathlib.Path | None = current_file if resumed else None
+
+        def persist_session() -> pathlib.Path:
+            nonlocal persisted_file
+            session_data["updated_at"] = datetime.now().isoformat()
+            persisted_file = agent.save_to_file(
+                current_file,
+                metadata={
+                    "session_id": session_data["session_id"],
+                    "started_at": session_data["started_at"],
+                    "updated_at": session_data["updated_at"],
+                    "history": session_data["history"],
+                },
+            )
+            return persisted_file
+
+        _print_banner(
+            resumed,
+            session_data,
+            agent,
+            workspace_dir=active_work_dir,
+            checkpoint_status=checkpoint_status,
             ui=ui,
-            spinner=spinner,
-            permission_manager=permission_manager,
-        ),
-        permission_manager=permission_manager,
-        **agent_kwargs,
-    )
-
-    if not checkpointing:
-        checkpoint_status = "desabilitado (--no-checkpoint)"
-    elif _attr("_find_git_repo")(active_work_dir) is not None:
-        checkpoint_status = "ativo"
-    else:
-        checkpoint_status = "indisponível (diretório não-Git)"
-
-    sessions_path = pathlib.Path(sessions_dir)
-    resumed = False
-
-    if session_id is not None:
-        try:
-            validated_id, current_file = resolve_session_target(sessions_path, session_id)
-            loaded = agent.load_from_file(current_file)
-            session_data = _restore_session_data(loaded, fallback_id=validated_id)
-            resumed = True
-        except (FileNotFoundError, ValueError) as exc:
-            print(f"Erro ao carregar sessão '{session_id}': {exc}", file=sys.stderr)
-            raise SystemExit(1) from exc
-    else:
-        new_id = generate_session_id(sessions_path)
-        now_iso = datetime.now().isoformat()
-        _, current_file = resolve_session_path(sessions_path, new_id)
-        session_data = {
-            "session_id": new_id,
-            "started_at": now_iso,
-            "updated_at": now_iso,
-            "history": [],
-        }
-
-    persisted_file: pathlib.Path | None = current_file if resumed else None
-
-    def persist_session() -> pathlib.Path:
-        nonlocal persisted_file
-        session_data["updated_at"] = datetime.now().isoformat()
-        persisted_file = agent.save_to_file(
-            current_file,
-            metadata={
-                "session_id": session_data["session_id"],
-                "started_at": session_data["started_at"],
-                "updated_at": session_data["updated_at"],
-                "history": session_data["history"],
-            },
         )
-        return persisted_file
 
-    _print_banner(
-        resumed,
-        session_data,
-        agent,
-        workspace_dir=active_work_dir,
-        checkpoint_status=checkpoint_status,
-        ui=ui,
-    )
+        while True:
+            try:
+                if ui.rich:
+                    ui.write("\n" + ui.divider())
+                prompt_text = ui.format_prompt() if ui.rich else "Você: "
+                user_input = await asyncio.to_thread(input, prompt_text)
+                user_input = user_input.strip()
+            except (KeyboardInterrupt, EOFError):
+                print("\nEncerrando sessão via interrupção...")
+                break
 
-    while True:
-        try:
+            if not user_input:
+                continue
+
+            lower_cmd = user_input.lower()
+            if lower_cmd in EXIT_COMMANDS:
+                print("\nEncerrando conversa...")
+                break
+            if lower_cmd == "/sessions":
+                _print_saved_sessions(sessions_path, ui)
+                continue
+            if lower_cmd in ("/load", "/resume") or lower_cmd.startswith(("/load ", "/resume ")):
+                if lower_cmd.startswith("/resume"):
+                    raw_target = user_input[len("/resume") :].strip() or "last"
+                else:
+                    raw_target = user_input[len("/load") :].strip()
+                loaded_result = _handle_load_command(raw_target, sessions_path, agent, ui)
+                if loaded_result is not None:
+                    session_data, current_file = loaded_result
+                    persisted_file = current_file
+                    _attr("apply_relative_budgets")(
+                        agent,
+                        max_turns=eff_max_turns,
+                        max_cost=eff_max_cost,
+                        default_turns=default_turns,
+                        default_cost=default_cost,
+                    )
+                continue
+            if lower_cmd in ("/undo", "/rollback"):
+                _handle_undo_command(agent, ui)
+                continue
+            if lower_cmd == "/auto-approve" or lower_cmd.startswith("/auto-approve "):
+                _handle_auto_approve_command(user_input[len("/auto-approve") :].strip(), agent, ui)
+                continue
+            if lower_cmd == "/permissions" or lower_cmd.startswith("/permissions "):
+                _handle_permissions_command(user_input[len("/permissions") :].strip(), agent, ui)
+                continue
+            if lower_cmd == "/theme" or lower_cmd.startswith("/theme "):
+                _handle_theme_command(user_input[len("/theme") :].strip(), ui)
+                continue
+            if lower_cmd == "memory":
+                _print_session_memory(session_data, agent, ui)
+                continue
+
+            prev_msg_count = len(agent.messages)
+            prev_turns = agent.n_turns
+            session_data["history"].append(
+                {
+                    "speaker": "user",
+                    "text": user_input,
+                    "timestamp": datetime.now().isoformat(),
+                }
+            )
+
             if ui.rich:
-                ui.write("\n" + ui.divider())
-            prompt_text = ui.format_prompt() if ui.rich else "Você: "
-            user_input = await asyncio.to_thread(input, prompt_text)
-            user_input = user_input.strip()
-        except (KeyboardInterrupt, EOFError):
-            print("\nEncerrando sessão via interrupção...")
-            break
-
-        if not user_input:
-            continue
-
-        lower_cmd = user_input.lower()
-        if lower_cmd in EXIT_COMMANDS:
-            print("\nEncerrando conversa...")
-            break
-        if lower_cmd == "/sessions":
-            _print_saved_sessions(sessions_path, ui)
-            continue
-        if lower_cmd in ("/load", "/resume") or lower_cmd.startswith(("/load ", "/resume ")):
-            if lower_cmd.startswith("/resume"):
-                raw_target = user_input[len("/resume") :].strip() or "last"
+                spinner.start()
             else:
-                raw_target = user_input[len("/load") :].strip()
-            loaded_result = _handle_load_command(raw_target, sessions_path, agent, ui)
-            if loaded_result is not None:
-                session_data, current_file = loaded_result
-                persisted_file = current_file
-            continue
-        if lower_cmd in ("/undo", "/rollback"):
-            _handle_undo_command(agent, ui)
-            continue
-        if lower_cmd == "/auto-approve" or lower_cmd.startswith("/auto-approve "):
-            _handle_auto_approve_command(user_input[len("/auto-approve") :].strip(), agent, ui)
-            continue
-        if lower_cmd == "/permissions" or lower_cmd.startswith("/permissions "):
-            _handle_permissions_command(user_input[len("/permissions") :].strip(), agent, ui)
-            continue
-        if lower_cmd == "/theme" or lower_cmd.startswith("/theme "):
-            _handle_theme_command(user_input[len("/theme") :].strip(), ui)
-            continue
-        if lower_cmd == "memory":
-            _print_session_memory(session_data, agent, ui)
-            continue
+                print("\n[Agente pensando...]")
+            renderer = TerminalStreamRenderer(stream=stdout, ui=ui, spinner=spinner) if streaming else None
+            try:
+                if renderer is not None:
+                    async with contextlib.aclosing(agent.run_stream(user_input)) as events:
+                        async for event in events:
+                            renderer.handle(event)
+                    response = renderer.final_text
+                else:
+                    response = await agent.run(user_input)
+            except (_attr("AgentLimitError"), StopIteration) as exc:
+                spinner.stop()
+                if renderer is not None:
+                    renderer.finish_on_interrupt()
+                persist_session()
+                if ui.rich:
+                    ui.write("\n" + ui.status("warn", f"Limite atingido: {exc}") + "\n")
+                else:
+                    print(f"\n[Limite atingido]: {exc}\n")
+                continue
+            except KeyboardInterrupt:
+                spinner.stop()
+                if renderer is not None:
+                    renderer.finish_on_interrupt()
+                if agent.n_turns == prev_turns:
+                    del agent.messages[prev_msg_count:]
+                    session_data["history"].pop()
+                else:
+                    persist_session()
+                if ui.rich:
+                    ui.write("\n" + ui.status("warn", "Interrompido pelo usuário"))
+                    if agent.last_rollback_message:
+                        ui.write(ui.status("info", f"Rollback automático: {agent.last_rollback_message}"))
+                    continue
+                print("\n[Interrompido pelo usuário]")
+                if agent.last_rollback_message:
+                    print(f"\n[Rollback automático]: {agent.last_rollback_message}")
+                print("-" * 60)
+                continue
+            except Exception as exc:
+                spinner.stop()
+                if renderer is not None:
+                    renderer.finish_on_interrupt()
+                if agent.n_turns == prev_turns:
+                    del agent.messages[prev_msg_count:]
+                    session_data["history"].pop()
+                else:
+                    persist_session()
+                if ui.rich:
+                    ui.write("\n" + ui.status("error", _format_provider_error(exc)))
+                    if agent.last_rollback_message:
+                        ui.write(ui.status("info", f"Rollback automático: {agent.last_rollback_message}"))
+                    continue
+                print(f"\n{_format_provider_error(exc)}")
+                if agent.last_rollback_message:
+                    print(f"\n[Rollback automático]: {agent.last_rollback_message}")
+                print("-" * 60)
+                continue
+            finally:
+                spinner.stop()
 
-        prev_msg_count = len(agent.messages)
-        prev_turns = agent.n_turns
-        session_data["history"].append(
-            {
-                "speaker": "user",
-                "text": user_input,
-                "timestamp": datetime.now().isoformat(),
-            }
-        )
-
-        if ui.rich:
-            spinner.start()
-        else:
-            print("\n[Agente pensando...]")
-        renderer = TerminalStreamRenderer(ui=ui, spinner=spinner) if streaming else None
-        try:
-            if renderer is not None:
-                async with contextlib.aclosing(agent.run_stream(user_input)) as events:
-                    async for event in events:
-                        renderer.handle(event)
-                response = renderer.final_text
-            else:
-                response = await agent.run(user_input)
-        except (_attr("AgentLimitError"), StopIteration) as exc:
-            spinner.stop()
-            if renderer is not None:
-                renderer.finish_on_interrupt()
+            session_data["history"].append(
+                {
+                    "speaker": "agent",
+                    "text": response,
+                    "timestamp": datetime.now().isoformat(),
+                }
+            )
             persist_session()
-            if ui.rich:
-                ui.write("\n" + ui.status("warn", f"Limite atingido: {exc}") + "\n")
-            else:
-                print(f"\n[Limite atingido]: {exc}\n")
-            continue
-        except KeyboardInterrupt:
-            spinner.stop()
-            if renderer is not None:
-                renderer.finish_on_interrupt()
-            if agent.n_turns == prev_turns:
-                del agent.messages[prev_msg_count:]
-                session_data["history"].pop()
-            else:
-                persist_session()
-            if ui.rich:
-                ui.write("\n" + ui.status("warn", "Interrompido pelo usuário"))
-                if agent.last_rollback_message:
-                    ui.write(ui.status("info", f"Rollback automático: {agent.last_rollback_message}"))
-                continue
-            print("\n[Interrompido pelo usuário]")
-            if agent.last_rollback_message:
-                print(f"\n[Rollback automático]: {agent.last_rollback_message}")
-            print("-" * 60)
-            continue
-        except Exception as exc:
-            spinner.stop()
-            if renderer is not None:
-                renderer.finish_on_interrupt()
-            if agent.n_turns == prev_turns:
-                del agent.messages[prev_msg_count:]
-                session_data["history"].pop()
-            else:
-                persist_session()
-            if ui.rich:
-                ui.write("\n" + ui.status("error", _format_provider_error(exc)))
-                if agent.last_rollback_message:
-                    ui.write(ui.status("info", f"Rollback automático: {agent.last_rollback_message}"))
-                continue
-            print(f"\n{_format_provider_error(exc)}")
-            if agent.last_rollback_message:
-                print(f"\n[Rollback automático]: {agent.last_rollback_message}")
-            print("-" * 60)
-            continue
-        finally:
-            spinner.stop()
 
-        session_data["history"].append(
-            {
-                "speaker": "agent",
-                "text": response,
-                "timestamp": datetime.now().isoformat(),
-            }
-        )
-        persist_session()
+            if ui.rich:
+                if renderer is None:
+                    body = response.replace("\n", "\n  ")
+                    ui.write(f"\n{ui.response_header()}\n  {body}")
+                turns = agent.n_turns - prev_turns
+                ui.write("\n" + ui.render_turn_footer(turns, agent.cost, checkpoint_ready=eff_checkpointing))
+                continue
+
+            if renderer is None:
+                print(f"\nAgente: {response}\n")
+            else:
+                print()
+            print("-" * 60)
+
+        session_data["ended_at"] = datetime.now().isoformat()
+        session_data["total_interactions"] = len(session_data["history"]) // 2
+        if session_data["history"] or persisted_file is not None:
+            persist_session()
+        session_data["raw_agent_memory"] = agent.get_session_memory()
 
         if ui.rich:
-            if renderer is None:
-                body = response.replace("\n", "\n  ")
-                ui.write(f"\n{ui.response_header()}\n  {body}")
-            turns = agent.n_turns - prev_turns
-            ui.write("\n" + ui.render_turn_footer(turns, agent.cost, checkpoint_ready=checkpointing))
-            continue
+            rows = [
+                ui.kv_row("Sessão", str(session_data["session_id"]), 10),
+                ui.kv_row(
+                    "Resumo",
+                    f"{session_data['total_interactions']} interações · {agent.n_turns} turnos internos "
+                    f"· custo est. ${agent.cost:.4f}",
+                    10,
+                ),
+            ]
+            if persisted_file is not None:
+                rows.append(ui.kv_row("Arquivo", ui.shorten(str(persisted_file), max(20, ui.width - 18)), 10))
+            ui.write("\n" + ui.panel("Sessão finalizada", rows))
+            return session_data
 
-        if renderer is None:
-            print(f"\nAgente: {response}\n")
-        else:
-            print()
-        print("-" * 60)
-
-    session_data["ended_at"] = datetime.now().isoformat()
-    session_data["total_interactions"] = len(session_data["history"]) // 2
-    if session_data["history"] or persisted_file is not None:
-        persist_session()
-    session_data["raw_agent_memory"] = agent.get_session_memory()
-
-    if ui.rich:
-        rows = [
-            ui.kv_row("Sessão", str(session_data["session_id"]), 10),
-            ui.kv_row(
-                "Resumo",
-                f"{session_data['total_interactions']} interações · {agent.n_turns} turnos internos "
-                f"· custo est. ${agent.cost:.4f}",
-                10,
-            ),
-        ]
+        print("\n" + "=" * 60)
+        print(f"Sessão finalizada: {session_data['session_id']}")
+        print(f"Interações guardadas na memória: {session_data['total_interactions']}")
         if persisted_file is not None:
-            rows.append(ui.kv_row("Arquivo", ui.shorten(str(persisted_file), max(20, ui.width - 18)), 10))
-        ui.write("\n" + ui.panel("Sessão finalizada", rows))
+            print(f"Sessão salva em: {persisted_file}")
+        print("=" * 60)
+
         return session_data
-
-    print("\n" + "=" * 60)
-    print(f"Sessão finalizada: {session_data['session_id']}")
-    print(f"Interações guardadas na memória: {session_data['total_interactions']}")
-    if persisted_file is not None:
-        print(f"Sessão salva em: {persisted_file}")
-    print("=" * 60)
-
-    return session_data
 
 
 def cli(argv: list[str] | None = None) -> int:
@@ -1406,7 +1432,7 @@ def cli(argv: list[str] | None = None) -> int:
 
     if cli_args.max_turns is not None or cli_args.max_cost is not None:
         try:
-            _attr("validate_headless_limits")(cli_args.max_turns, cli_args.max_cost)
+            _attr("validate_run_limits")(cli_args.max_turns, cli_args.max_cost)
         except ValueError as exc:
             return _emit_cli_error(f"Erro nos parâmetros: {exc}")
 
