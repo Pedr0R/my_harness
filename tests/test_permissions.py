@@ -709,6 +709,86 @@ class TestInvalidSettingsAndCliIntegration(unittest.TestCase):
             self.assertEqual(tty_stream.getvalue().count("JSON inválido"), 1)
             self.assertNotIn("JSON inválido", stderr_buf.getvalue())
 
+    def test_apply_patch_modes_fail_closed_multifile_rules_and_suggestion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            single_docs = "--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1 +1 @@\n-a\n+b\n"
+            multi_docs = (
+                "--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1 +1 @@\n-a\n+b\n"
+                "--- /dev/null\n+++ b/docs/new.md\n@@ -0,0 +1 @@\n+ok\n"
+            )
+            mixed_patch = (
+                "--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1 +1 @@\n-a\n+b\n"
+                "--- a/src/secret.py\n+++ b/src/secret.py\n@@ -1 +1 @@\n-x\n+y\n"
+            )
+
+            default_mgr = load_permissions(workspace_dir=root, user_settings_path=root / "u.json")
+            self.assertEqual(
+                default_mgr.evaluate(
+                    "apply_patch", {"patch": single_docs}, require_approval=APPROVAL_REQUIRED_TOOLS
+                ).effect,
+                PermissionEffect.ASK,
+            )
+
+            accept_mgr = load_permissions(
+                workspace_dir=root, cli_mode="acceptEdits", user_settings_path=root / "u.json"
+            )
+            self.assertEqual(
+                accept_mgr.evaluate(
+                    "apply_patch", {"patch": mixed_patch}, require_approval=APPROVAL_REQUIRED_TOOLS
+                ).effect,
+                PermissionEffect.ALLOW,
+            )
+
+            plan_mgr = load_permissions(
+                workspace_dir=root, cli_mode="plan", user_settings_path=root / "u.json"
+            )
+            self.assertEqual(
+                plan_mgr.evaluate(
+                    "apply_patch", {"patch": single_docs}, require_approval=APPROVAL_REQUIRED_TOOLS
+                ).effect,
+                PermissionEffect.DENY,
+            )
+
+            scoped_mgr = load_permissions(
+                workspace_dir=root,
+                cli_allow=["apply_patch(docs/**)"],
+                cli_deny=["apply_patch(src/secret.py)"],
+                user_settings_path=root / "u.json",
+            )
+            self.assertEqual(
+                scoped_mgr.evaluate(
+                    "apply_patch", {"patch": multi_docs}, require_approval=APPROVAL_REQUIRED_TOOLS
+                ).effect,
+                PermissionEffect.ALLOW,
+            )
+            # Fail-closed: mixed patch touching src/secret.py is denied, and allow(docs/**) never covers src/other.py
+            self.assertEqual(
+                scoped_mgr.evaluate(
+                    "apply_patch", {"patch": mixed_patch}, require_approval=APPROVAL_REQUIRED_TOOLS
+                ).effect,
+                PermissionEffect.DENY,
+            )
+            mixed_other = (
+                "--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1 +1 @@\n-a\n+b\n"
+                "--- a/src/other.py\n+++ b/src/other.py\n@@ -1 +1 @@\n-x\n+y\n"
+            )
+            self.assertEqual(
+                scoped_mgr.evaluate(
+                    "apply_patch", {"patch": mixed_other}, require_approval=APPROVAL_REQUIRED_TOOLS
+                ).effect,
+                PermissionEffect.ASK,
+            )
+
+            self.assertEqual(
+                suggest_permission_rule("apply_patch", {"patch": single_docs}, workspace_dir=root),
+                "apply_patch(docs/a.md)",
+            )
+            self.assertEqual(
+                suggest_permission_rule("apply_patch", {"patch": multi_docs}, workspace_dir=root),
+                "apply_patch",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

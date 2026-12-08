@@ -648,6 +648,54 @@ class TerminalUI:
             new = one_line(args.get("replace", ""))
             rows.append(self.kv_row("Preview", self.paint("- " + truncate(old, value_w - 2), "error", bg="bg_del")))
             rows.append(self.kv_row("", self.paint("+ " + truncate(new, value_w - 2), "success", bg="bg_add")))
+        elif tool_name == "apply_patch":
+            raw_patch = args.get("patch", "")
+            patch_str = raw_patch if isinstance(raw_patch, str) else str(raw_patch)
+            from guardrails.secrets_redaction import SecretsRedactionGuardrail
+            from tools.patch import preview_patch_lines, summarize_patch
+
+            summaries = summarize_patch(patch_str)
+            if not summaries:
+                rows.append(self.kv_row("Patch", f"{len(patch_str)} chars (diff inválido)"))
+            else:
+                total_add = sum(s.added for s in summaries)
+                total_del = sum(s.removed for s in summaries)
+                noun = "arquivo" if len(summaries) == 1 else "arquivos"
+                rows.append(self.kv_row("Arquivos", f"{len(summaries)} {noun} (+{total_add}/-{total_del})"))
+                kind_tags = {"create": "A", "edit": "M", "delete": "D", "rename": "R"}
+                kind_tokens = {"create": "success", "edit": "info", "delete": "error", "rename": "warning"}
+                max_files = 10
+                for item in summaries[:max_files]:
+                    tag = kind_tags.get(item.kind, "?")
+                    token = kind_tokens.get(item.kind, "text")
+                    stats_plain = f" (+{item.added}/-{item.removed})"
+                    path_text = f"{item.old_path} -> {item.path}" if item.old_path else item.path
+                    short_path = shorten_path(one_line(path_text), max(8, value_w - len(stats_plain) - 2))
+                    entry = (
+                        self.paint(tag, token, bold=True)
+                        + " "
+                        + self.paint(short_path, "text")
+                        + self.paint(f" (+{item.added}", "success")
+                        + self.paint("/", "muted")
+                        + self.paint(f"-{item.removed})", "error")
+                    )
+                    rows.append(self.kv_row("", entry))
+                if len(summaries) > max_files:
+                    extra = len(summaries) - max_files
+                    rows.append(self.kv_row("", self.paint(f"... e mais {extra} arquivo(s)", "muted")))
+
+                redactor = SecretsRedactionGuardrail()
+                preview_items, omitted = preview_patch_lines(patch_str, max_lines=6)
+                for idx_p, (sign, text) in enumerate(preview_items):
+                    safe_text = one_line(redactor.sanitize_output("apply_patch", text))
+                    label = "Preview" if idx_p == 0 else ""
+                    if sign == "-":
+                        styled = self.paint("- " + truncate(safe_text, max(4, value_w - 2)), "error", bg="bg_del")
+                    else:
+                        styled = self.paint("+ " + truncate(safe_text, max(4, value_w - 2)), "success", bg="bg_add")
+                    rows.append(self.kv_row(label, styled))
+                if omitted > 0:
+                    rows.append(self.kv_row("", self.paint(f"... (+{omitted} linhas)", "muted")))
         else:
             summary = ", ".join(f"{k}={one_line(v)}" for k, v in args.items())
             rows.append(self.kv_row("Argumentos", truncate(summary, value_w)))

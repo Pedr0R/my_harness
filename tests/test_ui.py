@@ -139,6 +139,41 @@ class TestApprovalCard(unittest.TestCase):
         for card in (bash, write, sr):
             self.assertEqual(len({ui.display_width(line) for line in card.splitlines()}), 1)
 
+    def test_apply_patch_approval_card_and_main_formatters(self) -> None:
+        u = _rich_ui(level=ui.COLOR_TRUECOLOR)
+        patch = (
+            "--- /dev/null\n"
+            "+++ b/new.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+token = 'ghp_1234567890abcdefghij123456'\n"
+            "+ok = 1\n"
+            "--- a/app.py\n"
+            "+++ b/app.py\n"
+            "@@ -1 +1 @@\n"
+            "-old_val\n"
+            "+new_val\n"
+        )
+        card = u.render_approval_card("apply_patch", {"patch": patch})
+        plain = ui.strip_ansi(card)
+        self.assertEqual(len({ui.display_width(line) for line in card.splitlines()}), 1)
+        self.assertIn("2 arquivos (+3/-1)", plain)
+        self.assertIn("new.py", plain)
+        self.assertIn("app.py", plain)
+        self.assertIn("[REDACTED]", plain)
+        self.assertNotIn("ghp_1234567890", plain)
+
+        bad_card = u.render_approval_card("apply_patch", {"patch": "not a diff"})
+        self.assertIn("diff inválido", ui.strip_ansi(bad_card))
+        self.assertEqual(len({ui.display_width(line) for line in bad_card.splitlines()}), 1)
+
+        prompt = main.format_approval_prompt("apply_patch", {"patch": patch}, max_preview=120)
+        self.assertIn("apply_patch:", prompt)
+        self.assertIn("create new.py (+2/-0)", prompt)
+        self.assertIn("edit app.py (+1/-1)", prompt)
+
+        evt_args = main._format_tool_event_args("apply_patch", {"patch": patch}, max_preview=80)
+        self.assertIn("2 arquivos: new.py, app.py", evt_args)
+
 
 class TestThemePersistence(unittest.TestCase):
     def test_save_load_preserves_other_keys_and_tolerates_errors(self) -> None:

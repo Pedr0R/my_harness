@@ -50,6 +50,35 @@ class PathSandboxingGuardrail(BaseGuardrail):
         if not self.enabled or tool_name not in FILE_TOOLS:
             return GuardrailResult(allowed=True)
 
+        root = self.root_dir if self.root_dir is not None else pathlib.Path.cwd().resolve()
+
+        if tool_name == "apply_patch":
+            raw_patch = args.get("patch")
+            if not isinstance(raw_patch, str) or not raw_patch.strip():
+                return GuardrailResult(
+                    allowed=False,
+                    reason="Blocked by path sandbox (invalid patch).",
+                )
+            from tools.patch import (
+                PatchError,
+                extract_patch_paths,
+                extract_raw_header_paths,
+                resolve_safe_patch_path,
+            )
+
+            try:
+                paths = extract_patch_paths(raw_patch)
+            except PatchError:
+                paths = extract_raw_header_paths(raw_patch)
+
+            for raw_item in paths:
+                try:
+                    resolve_safe_patch_path(raw_item, root)
+                except PatchError as exc:
+                    return GuardrailResult(allowed=False, reason=str(exc))
+
+            return GuardrailResult(allowed=True)
+
         if "path" not in args and tool_name in DEFAULT_PATH_TOOLS:
             raw_path: Any = "."
         else:
@@ -61,7 +90,6 @@ class PathSandboxingGuardrail(BaseGuardrail):
                 reason="Blocked by path sandbox (invalid path).",
             )
 
-        root = self.root_dir if self.root_dir is not None else pathlib.Path.cwd().resolve()
         try:
             resolved = (root / pathlib.Path(raw_path)).resolve()
         except OSError:
