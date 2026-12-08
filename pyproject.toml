@@ -24,7 +24,7 @@ dev = [
 myhns = "main:cli"
 
 [tool.setuptools]
-py-modules = ["main", "agent", "session", "workspace", "ui", "headless"]
+py-modules = ["main", "agent", "session", "workspace", "ui", "headless", "permissions"]
 packages = ["providers", "tools", "guardrails"]
 
 [tool.pytest.ini_options]

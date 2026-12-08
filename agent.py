@@ -16,6 +16,7 @@ from guardrails import (
     run_guardrail_checks,
     sanitize_with_guardrails,
 )
+from permissions import ApprovalMode, PermissionEffect, PermissionManager
 from providers import ModelProvider, ModelResponse, get_provider, stream_or_complete
 from session import load_session_file, save_session_file
 from tools import APPROVAL_REQUIRED_TOOLS, TOOL_SCHEMAS, _truncate, build_tools, tool_spawn_subagent
@@ -156,6 +157,7 @@ class Agent:
     auto_approve: bool = True
     require_approval: set[str] = field(default_factory=lambda: set(APPROVAL_REQUIRED_TOOLS))
     approval_callback: ApprovalCallback | None = None
+    permission_manager: PermissionManager | None = None
     depth: int = 0
     max_depth: int = 3
     parent: Agent | None = field(default=None, repr=False)
@@ -211,11 +213,31 @@ class Agent:
         )
         child_guardrails = clone_guardrails(self.guardrails, root_dir=target_workspace)
 
+        child_permission_manager = (
+            self.permission_manager.clone_for_workspace(target_workspace)
+            if self.permission_manager is not None
+            else None
+        )
+
         if approval_callback is not None:
             child_approval_cb: ApprovalCallback | None = approval_callback
         else:
             for_agent = getattr(self.approval_callback, "for_agent", None)
-            child_approval_cb = for_agent(name) if callable(for_agent) else self.approval_callback
+            if callable(for_agent):
+                try:
+                    sig = inspect.signature(for_agent)
+                    accepts_pm = "permission_manager" in sig.parameters or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_pm = False
+                child_approval_cb = (
+                    for_agent(name, permission_manager=child_permission_manager)
+                    if accepts_pm
+                    else for_agent(name)
+                )
+            else:
+                child_approval_cb = self.approval_callback
 
         child_tools = build_tools(target_workspace) if tools is None else dict(tools)
         child_schemas = list(self.tool_schemas) if tool_schemas is None else list(tool_schemas)
@@ -235,6 +257,7 @@ class Agent:
             auto_approve=self.auto_approve if auto_approve is None else auto_approve,
             require_approval=set(self.require_approval),
             approval_callback=child_approval_cb,
+            permission_manager=child_permission_manager,
             depth=self.depth + 1,
             max_depth=self.max_depth,
             parent=self,
@@ -425,6 +448,34 @@ class Agent:
         effective_args: dict[str, Any],
     ) -> ApprovalDecision:
         """Solicita aprovação humana para ferramentas configuradas em require_approval."""
+        if self.permission_manager is not None:
+            evaluation = self.permission_manager.evaluate(
+                call_name,
+                effective_args,
+                require_approval=self.require_approval,
+            )
+            if evaluation.effect is PermissionEffect.DENY:
+                return ApprovalDecision(ApprovalAction.REJECT, reason=evaluation.reason)
+            if evaluation.effect is PermissionEffect.ALLOW:
+                return ApprovalDecision(ApprovalAction.APPROVE)
+            if self.auto_approve and evaluation.matched_rule is None:
+                return ApprovalDecision(ApprovalAction.APPROVE)
+            if self.approval_callback is None:
+                return ApprovalDecision(
+                    ApprovalAction.REJECT,
+                    reason="nenhum callback de aprovação configurado",
+                )
+
+            raw = self.approval_callback(call_name, dict(effective_args))
+            if inspect.isawaitable(raw):
+                raw = await raw
+
+            decision = _normalize_approval_decision(raw)
+            if decision.action is ApprovalAction.APPROVE_ALL:
+                self.auto_approve = True
+                self.permission_manager.set_mode(ApprovalMode.AUTO, source="session")
+            return decision
+
         if self.auto_approve or call_name not in self.require_approval:
             return ApprovalDecision(ApprovalAction.APPROVE)
         if self.approval_callback is None:
