@@ -313,6 +313,81 @@ class TestAgentLimitsAndCompaction(unittest.TestCase):
         self.assertEqual(agent.messages[1], {"role": "assistant", "content": "SUMMARY_LONG"})
         self.assertEqual(agent.messages[2:], history[-expected_keep:])
 
+    def test_compaction_records_cost_and_enforces_max_cost(self) -> None:
+        provider = FakeProvider(
+            [
+                ModelResponse(content="SUMMARY", cost=0.35),
+                ModelResponse(content="DONE", cost=0.15),
+                ModelResponse(content="BLOCKED", cost=0.10),
+            ]
+        )
+        history = [{"role": "system", "content": "SYS"}] + [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"m_{i}_" + ("x" * 30)}
+            for i in range(6)
+        ]
+        agent = Agent(
+            model=provider,
+            compact_at_tokens=100,
+            max_turns=10,
+            max_cost=0.45,
+            messages=list(history),
+        )
+
+        reply = asyncio.run(agent.run("next"))
+        self.assertEqual(reply, "DONE")
+        self.assertAlmostEqual(agent.cost, 0.50)
+
+        with self.assertRaises(AgentLimitError) as ctx:
+            asyncio.run(agent.run("blocked"))
+        self.assertIn("max_cost", str(ctx.exception))
+        self.assertEqual(len(provider.calls), 2)
+
+    def test_compaction_propagates_cost_to_parent_subagent(self) -> None:
+        child_provider = FakeProvider(
+            [
+                ModelResponse(content="CHILD_SUMMARY", cost=0.25),
+                ModelResponse(content="CHILD_DONE", cost=0.10),
+            ]
+        )
+        parent_provider = FakeProvider([])
+        parent = Agent(model=parent_provider, instructions="parent", max_cost=5.00)
+        child = parent.create_subagent("worker", model=child_provider)
+        child.compact_at_tokens = 100
+        child.messages = [{"role": "system", "content": "SYS"}] + [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"c_{i}_" + ("z" * 30)}
+            for i in range(6)
+        ]
+
+        reply = asyncio.run(child.run("go"))
+        self.assertEqual(reply, "CHILD_DONE")
+        self.assertAlmostEqual(child.cost, 0.35)
+        self.assertAlmostEqual(parent.cost, 0.35)
+
+    def test_compaction_handles_mapping_and_missing_cost(self) -> None:
+        seed = [{"role": "system", "content": "SYS"}] + [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"k_{i}_" + ("w" * 30)}
+            for i in range(6)
+        ]
+        provider = FakeProvider(
+            [
+                {"content": "SUMMARY_NO_COST"},  # type: ignore[list-item]
+                ModelResponse(content="OK_1", cost=0.05),
+            ]
+        )
+        agent_missing = Agent(model=provider, compact_at_tokens=100, messages=list(seed))
+        self.assertEqual(asyncio.run(agent_missing.run("go")), "OK_1")
+        self.assertAlmostEqual(agent_missing.cost, 0.05)
+
+        provider_none = FakeProvider(
+            [
+                {"content": "SUMMARY_NONE_COST", "cost": None},  # type: ignore[list-item]
+                ModelResponse(content="OK_2", cost=0.02),
+            ]
+        )
+        agent_none = Agent(model=provider_none, compact_at_tokens=100, messages=list(seed))
+        self.assertEqual(asyncio.run(agent_none.run("go")), "OK_2")
+        self.assertAlmostEqual(agent_none.cost, 0.02)
+
 
 class TestAgentSessionPersistence(unittest.TestCase):
     def setUp(self) -> None:
