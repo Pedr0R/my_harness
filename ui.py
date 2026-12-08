@@ -756,6 +756,7 @@ class Spinner:
     def start(self) -> None:
         if not self._ui.rich or self._thread is not None:
             return
+        self._stop.clear()
         self._active = True
         self._thread = threading.Thread(target=self._run, name="myhns-spinner", daemon=True)
         self._thread.start()

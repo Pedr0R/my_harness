@@ -5,6 +5,7 @@ import io
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -232,6 +233,33 @@ class TestCliEntrypointAndWorkspaceIntegration(unittest.TestCase):
             self.assertIn("Checkpoint Git: indisponível (diretório não-Git)", banner_plain)
             plain_agent = captured_agents[1]
             self.assertIn("REGRA_NONGIT_WS", getattr(plain_agent, "instructions", "") or "")
+
+    def test_runtime_module_packaged_and_lazy_loaded(self) -> None:
+        pyproject_text = (pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('"runtime"', pyproject_text)
+
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import contextlib, io, sys, main\n"
+                    "buf = io.StringIO()\n"
+                    "with contextlib.redirect_stdout(buf):\n"
+                    "    code = main.cli(['--version'])\n"
+                    "assert code == 0\n"
+                    "assert 'runtime' not in sys.modules and 'agent' not in sys.modules\n"
+                ),
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
 
 if __name__ == "__main__":

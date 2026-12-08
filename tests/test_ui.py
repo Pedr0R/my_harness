@@ -6,6 +6,7 @@ import json
 import pathlib
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -277,6 +278,48 @@ class TestRichRenderer(unittest.TestCase):
             spinner.start()
             spinner.stop()
         self.assertIn("\x1b[2K", u.stream.getvalue())
+
+    def test_spinner_restarts_across_multiple_turns(self) -> None:
+        u = _rich_ui()
+        spinner = ui.Spinner(u)
+
+        real_sleep = time.sleep
+
+        def wait_for_growth(previous_len: int) -> None:
+            deadline = time.monotonic() + 1.0
+            while len(u.stream.getvalue()) <= previous_len and time.monotonic() < deadline:
+                real_sleep(0.002)
+            self.assertGreater(len(u.stream.getvalue()), previous_len)
+
+        with mock.patch("ui.time.sleep", lambda _s: real_sleep(0.001)):
+            spinner.start()
+            wait_for_growth(0)
+            spinner.stop()
+            self.assertIsNone(spinner._thread)
+            after_turn1 = u.stream.getvalue()
+            self.assertIn("\x1b[2K", after_turn1)
+
+            turn1_len = len(after_turn1)
+            spinner.start()
+            wait_for_growth(turn1_len)
+            spinner.stop()
+            self.assertIsNone(spinner._thread)
+            turn2_output = u.stream.getvalue()[turn1_len:]
+            self.assertIn("Pensando...", turn2_output)
+            self.assertIn("\x1b[2K", turn2_output)
+
+    def test_spinner_duplicate_start_is_noop(self) -> None:
+        u = _rich_ui()
+        spinner = ui.Spinner(u)
+        real_sleep = time.sleep
+        with mock.patch("ui.time.sleep", lambda _s: real_sleep(0.001)):
+            spinner.start()
+            first_thread = spinner._thread
+            self.assertIsNotNone(first_thread)
+            spinner.start()
+            self.assertIs(spinner._thread, first_thread)
+            spinner.stop()
+            self.assertIsNone(spinner._thread)
 
 
 class TestCliFlags(unittest.TestCase):

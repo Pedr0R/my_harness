@@ -7,29 +7,30 @@ import contextlib
 from dataclasses import dataclass
 from datetime import datetime
 import json
-import math
 import pathlib
 import sys
 from typing import Any, TextIO
 
 from agent import (
-    Agent,
     AgentEvent,
     AgentLimitError,
     ApprovalAction,
     ApprovalDecision,
     EventType,
-    discover_context,
 )
-from guardrails import BaseGuardrail, GuardrailsConfig, build_guardrails, sanitize_with_guardrails
+from guardrails import BaseGuardrail, sanitize_with_guardrails
 from permissions import (
-    ApprovalMode,
     PermissionEffect,
     PermissionEvaluation,
     PermissionManager,
-    load_permissions,
 )
-from providers import get_provider
+from runtime import (
+    ProviderInitError,
+    RuntimeOptions,
+    apply_relative_budgets,
+    bootstrap_runtime,
+    validate_run_limits,
+)
 from session import (
     DEFAULT_SESSIONS_DIR,
     generate_session_id,
@@ -37,7 +38,6 @@ from session import (
     resolve_session_target,
     restore_session_data,
 )
-from tools import TOOL_SCHEMAS, build_tools
 
 
 EXIT_SUCCESS = 0
@@ -74,17 +74,7 @@ class HeadlessResult:
 
 def validate_headless_limits(max_turns: int | None, max_cost: float | None) -> None:
     """Valida limites opcionais de turnos e custo antes da execução."""
-    if max_turns is not None:
-        if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
-            raise ValueError(f"--max-turns inválido ({max_turns!r}): informe um inteiro >= 1.")
-    if max_cost is not None:
-        if (
-            isinstance(max_cost, bool)
-            or not isinstance(max_cost, (int, float))
-            or not math.isfinite(float(max_cost))
-            or float(max_cost) <= 0
-        ):
-            raise ValueError(f"--max-cost inválido ({max_cost!r}): informe um valor numérico > 0.")
+    validate_run_limits(max_turns, max_cost)
 
 
 def _sanitize_tool_args(
@@ -282,25 +272,6 @@ def _create_headless_approval_gate(denied_tools: list[str], agent_name: str | No
     return _gate
 
 
-def _build_guardrails_config(
-    disabled_guardrails: list[str] | None,
-    root_dir: pathlib.Path,
-) -> GuardrailsConfig:
-    config = GuardrailsConfig.from_env()
-    config.root_dir = root_dir.resolve()
-    disabled = set(disabled_guardrails or [])
-    if "all" in disabled:
-        config.path_sandboxing = False
-        config.command_safety = False
-        config.secrets_redaction = False
-        config.loop_detection = False
-    else:
-        for name in disabled:
-            if hasattr(config, name):
-                setattr(config, name, False)
-    return config
-
-
 async def run_headless(
     prompt: str,
     *,
@@ -329,25 +300,45 @@ async def run_headless(
     if output_format not in OUTPUT_FORMATS:
         valid = ", ".join(OUTPUT_FORMATS)
         raise ValueError(f"Formato de saída inválido: {output_format!r}. Opções: {valid}.")
-    validate_headless_limits(max_turns, max_cost)
+    validate_run_limits(max_turns, max_cost)
 
     out_stream = sys.stdout if stdout is None else stdout
     err_stream = sys.stderr if stderr is None else stderr
 
-    active_work_dir = (
-        pathlib.Path(workspace_dir).resolve()
-        if workspace_dir is not None
-        else pathlib.Path.cwd().resolve()
+    denied_tools: list[str] = []
+    policy_denied_tools: list[str] = []
+    options = RuntimeOptions(
+        workspace_dir=workspace_dir,
+        provider_name=provider_name,
+        model_name=model_name,
+        provider=provider,
+        disabled_guardrails=disabled_guardrails,
+        checkpointing=checkpointing,
+        auto_approve=auto_approve,
+        approval_mode=approval_mode,
+        allow_rules=allow_rules,
+        deny_rules=deny_rules,
+        ask_rules=ask_rules,
+        user_settings_path=user_settings_path,
+        project_settings_path=project_settings_path,
+        session_id=session_id,
+        sessions_dir=sessions_dir,
+        max_turns=max_turns,
+        max_cost=max_cost,
     )
 
     try:
-        if provider is None:
-            provider_kwargs: dict[str, Any] = {"model": model_name} if model_name else {}
-            active_provider = get_provider(provider_name, **provider_kwargs)
-        else:
-            active_provider = provider
-    except Exception as exc:
-        err_msg = f"Erro ao inicializar provedor: {exc}"
+        assembled = bootstrap_runtime(
+            options,
+            agent_name="SWE-Agent",
+            wrap_permission_manager=lambda base_pm: _HeadlessPermissionManager.from_manager(
+                base_pm, policy_denied_tools
+            ),
+            approval_callback_factory=lambda _pm: _create_headless_approval_gate(denied_tools),
+        )
+    except ProviderInitError as exc:
+        root_exc = exc.__cause__ or exc
+        err_msg = f"Erro ao inicializar provedor: {root_exc}"
         emit_headless_error(
             err_msg,
             output_format=output_format,
@@ -365,46 +356,13 @@ async def run_headless(
             error=err_msg,
         )
 
-    guardrails_config = _build_guardrails_config(disabled_guardrails, active_work_dir)
-    discovered_ctx = discover_context(active_work_dir)
-    base_instructions = (
-        "Você é um assistente de engenharia de software conciso e prestativo. "
-        f"Mantenha o contexto das mensagens anteriores.\nWorkspace ativo: {active_work_dir}"
-    )
-    instructions = f"{base_instructions}\n\n{discovered_ctx}" if discovered_ctx else base_instructions
-
-    cli_mode = approval_mode if approval_mode is not None else ("auto" if auto_approve else None)
-    base_pm = load_permissions(
-        workspace_dir=active_work_dir,
-        cli_mode=cli_mode,
-        cli_allow=allow_rules,
-        cli_deny=deny_rules,
-        cli_ask=ask_rules,
-        user_settings_path=user_settings_path,
-        project_settings_path=project_settings_path,
-    )
-    for perm_error in base_pm.errors:
+    for perm_error in assembled.permission_errors:
         err_stream.write(f"[Aviso de permissões]: {perm_error}\n")
         err_stream.flush()
 
-    denied_tools: list[str] = []
-    policy_denied_tools: list[str] = []
-    permission_manager = _HeadlessPermissionManager.from_manager(base_pm, policy_denied_tools)
-    effective_auto_approve = permission_manager.mode is ApprovalMode.AUTO
-
-    agent = Agent(
-        name="SWE-Agent",
-        model=active_provider,
-        instructions=instructions,
-        guardrails=build_guardrails(guardrails_config),
-        tools=build_tools(active_work_dir),
-        tool_schemas=list(TOOL_SCHEMAS),
-        checkpointing=checkpointing,
-        workspace_dir=active_work_dir,
-        auto_approve=effective_auto_approve,
-        approval_callback=_create_headless_approval_gate(denied_tools),
-        permission_manager=permission_manager,
-    )
+    agent = assembled.agent
+    default_turns = agent.max_turns
+    default_cost = agent.max_cost
 
     sessions_path = pathlib.Path(sessions_dir)
     if session_id is not None:
@@ -445,10 +403,13 @@ async def run_headless(
     prev_msg_count = len(agent.messages)
     prev_turns = agent.n_turns
     prev_cost = agent.cost
-    turn_budget = max_turns if max_turns is not None else agent.max_turns
-    cost_budget = float(max_cost) if max_cost is not None else agent.max_cost
-    agent.max_turns = prev_turns + turn_budget
-    agent.max_cost = prev_cost + cost_budget
+    apply_relative_budgets(
+        agent,
+        max_turns=max_turns,
+        max_cost=max_cost,
+        default_turns=default_turns,
+        default_cost=default_cost,
+    )
 
     def persist_session() -> pathlib.Path:
         session_data["updated_at"] = datetime.now().isoformat()

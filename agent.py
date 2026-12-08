@@ -393,6 +393,8 @@ class Agent:
             tools=[],
         )
         content = summary.get("content", "") if hasattr(summary, "get") else getattr(summary, "content", "")
+        raw_cost = summary.get("cost", 0.0) if hasattr(summary, "get") else getattr(summary, "cost", 0.0)
+        self._record_turn_cost(float(raw_cost or 0.0))
         keep = max(4, int(len(self.messages) * 0.30))
         self.messages = [
             self.messages[0],
