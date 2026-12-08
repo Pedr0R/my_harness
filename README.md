@@ -13,6 +13,7 @@ Um harness leve e modular para agentes autônomos de software (SWE Agents) em Py
   - `read_file`: Leitura de arquivos com offset e limite de linhas.
   - `write_file`: Criação e sobrescrita de arquivos.
   - `search_replace`: Substituição precisa de textos em arquivos.
+  - `apply_patch`: Aplicação atômica de diff unificado (`---`/`+++`/`@@`) para criar, editar, renomear ou remover múltiplos arquivos em uma chamada.
   - `grep`: Busca de texto literal ou regex em arquivos e diretórios com filtro glob e limite de resultados.
   - `list_dir`: Listagem hierárquica de diretórios e arquivos com profundidade configurável (`max_depth`).
   - `find_files`: Busca recursiva de arquivos por padrão glob de nome ou caminho relativo.
@@ -20,8 +21,8 @@ Um harness leve e modular para agentes autônomos de software (SWE Agents) em Py
 - **Chat Interativo no Terminal**: Conversação contínua com histórico e memória em array/dicionário.
 - **Streaming em Tempo Real**: Emissão progressiva de tokens e eventos de execução de ferramentas (`Agent.run_stream`), com suporte nativo em Gemini e APIs compatíveis via SSE, fallback para provedores sem streaming e flag `--no-stream`.
 - **Persistência de Sessões**: Salvamento automático após cada turno em `.sessions/<session_id>.json` e retomada via CLI (`--session`) ou comando `/load`.
-- **Guardrails de Segurança**: Sandboxing de caminhos (`read_file`/`write_file`/`search_replace`/`grep`/`list_dir`/`find_files`), bloqueio de comandos destrutivos no `bash`, redação automática de segredos (`[REDACTED]`) e detecção de loops de ferramentas.
-- **Confirmação Humana (HitL) e Permissões Persistentes**: Aprovação interativa antes de executar chamadas com efeito colateral (`bash`, `write_file`, `search_replace`), com regras granulares em `~/.myhns/settings.json` e `.myhns/settings.json`, modos nomeados (`default`, `acceptEdits`, `plan`, `auto`), salvamento rápido ao responder `a`, flag `--auto-approve` (`-y`) e comandos `/permissions` e `/auto-approve`.
+- **Guardrails de Segurança**: Sandboxing de caminhos (`read_file`/`write_file`/`search_replace`/`apply_patch`/`grep`/`list_dir`/`find_files`), bloqueio de comandos destrutivos no `bash`, redação automática de segredos (`[REDACTED]`) e detecção de loops de ferramentas.
+- **Confirmação Humana (HitL) e Permissões Persistentes**: Aprovação interativa antes de executar chamadas com efeito colateral (`bash`, `write_file`, `search_replace`, `apply_patch`), com regras granulares em `~/.myhns/settings.json` e `.myhns/settings.json`, modos nomeados (`default`, `acceptEdits`, `plan`, `auto`), salvamento rápido ao responder `a`, flag `--auto-approve` (`-y`) e comandos `/permissions` e `/auto-approve`.
 - **Checkpoint de Workspace e Rollback Automático**: Snapshots isolados via Git (`GIT_INDEX_FILE` temporário, sem poluir `git stash` ou `.git/index`), rollback automático em caso de falha/interrupção no meio do turno e comando manual `/undo` (ou `/rollback`), preservando `.sessions/` e alterações prévias do usuário.
 - **Compactação de Contexto**: Redução automática de mensagens para evitar estourar a janela de contexto.
 
@@ -165,7 +166,7 @@ myhns -p "Crie notes.txt e confirme o conteúdo." --provider replay --model test
   - `text` *(padrão)*: imprime apenas a resposta final do agente no `stdout`.
   - `json`: imprime um único objeto JSON contendo `result`, `session_id`, `turns`, `cost`, `tool_calls` e `error`.
   - `stream-json`: emite um evento `AgentEvent` JSON por linha (NDJSON) durante a execução.
-- **Segurança sem TTY**: chamadas de ferramentas com efeito colateral (`bash`, `write_file`, `search_replace`) são recusadas por padrão no modo headless, salvo quando `--auto-approve` (`-y`) é informado.
+- **Segurança sem TTY**: chamadas de ferramentas com efeito colateral (`bash`, `write_file`, `search_replace`, `apply_patch`) são recusadas por padrão no modo headless, salvo quando `--auto-approve` (`-y`) é informado.
 - **Códigos de saída**:
   - `0`: execução concluída com sucesso.
   - `1`: erro de execução, parâmetros inválidos, sessão ausente ou falha de provedor.
@@ -198,8 +199,8 @@ O `myhns` carrega regras persistentes do usuário em `~/.myhns/settings.json` e 
 
 - **Ordem de avaliação**: `deny` sempre vence, seguido pelo modo `plan` (somente leitura), depois `ask`, depois `allow` e, por fim, o modo ativo.
 - **Modos disponíveis (`--approval-mode` ou `/permissions mode <modo>`)**:
-  - `default`: pergunta confirmação em ferramentas com efeito colateral (`bash`, `write_file`, `search_replace`).
-  - `acceptEdits`: aprova `write_file` e `search_replace` automaticamente e pergunta para `bash`.
+  - `default`: pergunta confirmação em ferramentas com efeito colateral (`bash`, `write_file`, `search_replace`, `apply_patch`).
+  - `acceptEdits`: aprova `write_file`, `search_replace` e `apply_patch` automaticamente e pergunta para `bash`.
   - `plan`: modo somente leitura (permite apenas `read_file`, `grep`, `list_dir` e `find_files`, bloqueando escritas e comandos).
   - `auto`: equivale a `--auto-approve` (respeitando regras `deny` e `ask`).
 - **Salvar regra pelo prompt (`a`)**: ao responder `a` no prompt de confirmação, você pode salvar a regra sugerida (ex.: `bash(pytest*)`) no projeto (`.myhns/settings.json`), no usuário (`~/.myhns/settings.json`) ou apenas para a sessão atual.

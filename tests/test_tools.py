@@ -8,14 +8,18 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
-from agent import discover_context
+from agent import Agent, ApprovalAction, ApprovalDecision, discover_context
+from guardrails import GuardrailsConfig, build_guardrails
+from providers.base import ModelResponse, ToolCall
 from tools import (
     APPROVAL_REQUIRED_TOOLS,
     TOOLS,
     TOOL_SCHEMAS,
     _truncate,
     build_tools,
+    tool_apply_patch,
     tool_bash,
     tool_bash_async,
     tool_find_files,
@@ -576,7 +580,10 @@ class TestDiscoverContext(unittest.TestCase):
 
 class TestToolSpecsApprovalMetadata(unittest.TestCase):
     def test_approval_required_tools_and_clean_schemas(self) -> None:
-        self.assertEqual(APPROVAL_REQUIRED_TOOLS, frozenset({"bash", "write_file", "search_replace"}))
+        self.assertEqual(
+            APPROVAL_REQUIRED_TOOLS,
+            frozenset({"bash", "write_file", "search_replace", "apply_patch"}),
+        )
         for schema in TOOL_SCHEMAS:
             self.assertEqual(set(schema.keys()), {"name", "description", "parameters"})
 
@@ -723,6 +730,424 @@ class TestWorkspaceBoundTools(unittest.TestCase):
             asyncio.run(tools_a["bash"](cmd="echo ok", cwd=str(self.root_b)))
         with self.assertRaises(TypeError):
             asyncio.run(tools_default["bash"](cmd="echo ok", cwd=str(self.root_b)))
+
+
+class _SequenceProvider:
+    model = "fake-patch-model"
+
+    def __init__(self, responses: list[ModelResponse]) -> None:
+        self._responses = list(responses)
+
+    async def complete(self, messages, tools) -> ModelResponse:
+        del messages, tools
+        if self._responses:
+            return self._responses.pop(0)
+        return ModelResponse(content="ok", cost=0.0)
+
+
+class TestApplyPatch(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        base = pathlib.Path(self._tmp.name).resolve()
+        self.root = base / "ws"
+        self.outside = base / "outside"
+        self.root.mkdir()
+        self.outside.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_three_file_patch_create_edit_delete_and_prefix_variants(self) -> None:
+        (self.root / "app.py").write_text("line1\nold_val\nline3\n", encoding="utf-8")
+        (self.root / "obsolete.py").write_text("bye\n", encoding="utf-8")
+
+        patch = (
+            "diff --git a/sub/created.py b/sub/created.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\t2026-12-07 10:00:00\n"
+            "+++ b/sub/created.py\t2026-12-07 10:00:01\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+x = 1\n"
+            "+y = 2\n"
+            "--- app.py\t2026-12-07 10:00:00\n"
+            "+++ app.py\t2026-12-07 10:00:01\n"
+            "@@ -1,3 +1,3 @@\n"
+            " line1\n"
+            "-old_val\n"
+            "+new_val\n"
+            " line3\n"
+            "--- a/obsolete.py\n"
+            "+++ /dev/null\n"
+            "@@ -1 +0,0 @@\n"
+            "-bye\n"
+        )
+        res = tool_apply_patch(patch, root_dir=self.root)
+        self.assertIn("3 arquivos", res)
+        self.assertEqual((self.root / "sub" / "created.py").read_text(encoding="utf-8"), "x = 1\ny = 2\n")
+        self.assertEqual((self.root / "app.py").read_text(encoding="utf-8"), "line1\nnew_val\nline3\n")
+        self.assertFalse((self.root / "obsolete.py").exists())
+
+    def test_atomicity_on_hunk_mismatch_leaves_workspace_untouched(self) -> None:
+        (self.root / "edit_ok.py").write_text("a\nb\nc\n", encoding="utf-8")
+        (self.root / "bad_hunk.py").write_text("alpha\nbeta\n", encoding="utf-8")
+
+        patch = (
+            "--- /dev/null\n"
+            "+++ b/new_never.py\n"
+            "@@ -0,0 +1 @@\n"
+            "+created\n"
+            "--- a/edit_ok.py\n"
+            "+++ b/edit_ok.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            " a\n"
+            "-b\n"
+            "+B\n"
+            " c\n"
+            "--- a/bad_hunk.py\n"
+            "+++ b/bad_hunk.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " alpha\n"
+            "-MISSING_LINE\n"
+            "+replaced\n"
+        )
+        res = tool_apply_patch(patch, root_dir=self.root)
+        self.assertTrue(res.startswith("ERRO:"))
+        self.assertIn("bad_hunk.py", res)
+        self.assertIn("hunk #1", res)
+        self.assertFalse((self.root / "new_never.py").exists())
+        self.assertEqual((self.root / "edit_ok.py").read_text(encoding="utf-8"), "a\nb\nc\n")
+        self.assertEqual((self.root / "bad_hunk.py").read_text(encoding="utf-8"), "alpha\nbeta\n")
+
+    def test_atomicity_on_os_replace_failure_rolls_back_prior_files(self) -> None:
+        (self.root / "first.txt").write_text("before\n", encoding="utf-8")
+        (self.root / "second.txt").write_text("two\n", encoding="utf-8")
+        patch = (
+            "--- /dev/null\n"
+            "+++ b/nested/brand_new.txt\n"
+            "@@ -0,0 +1 @@\n"
+            "+fresh\n"
+            "--- a/first.txt\n"
+            "+++ b/first.txt\n"
+            "@@ -1 +1 @@\n"
+            "-before\n"
+            "+after\n"
+            "--- a/second.txt\n"
+            "+++ b/second.txt\n"
+            "@@ -1 +1 @@\n"
+            "-two\n"
+            "+TWO\n"
+        )
+        real_replace = os.replace
+        calls = 0
+
+        def flaky_replace(src, dst):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise OSError("simulated disk failure")
+            return real_replace(src, dst)
+
+        with mock.patch("tools.patch.os.replace", side_effect=flaky_replace):
+            res = tool_apply_patch(patch, root_dir=self.root)
+
+        self.assertTrue(res.startswith("ERRO:"))
+        self.assertIn("alterações revertidas", res)
+        self.assertFalse((self.root / "nested" / "brand_new.txt").exists())
+        self.assertFalse((self.root / "nested").exists())
+        self.assertEqual((self.root / "first.txt").read_text(encoding="utf-8"), "before\n")
+        self.assertEqual((self.root / "second.txt").read_text(encoding="utf-8"), "two\n")
+
+    def test_line_displacement_fuzz_and_rejection_rules(self) -> None:
+        lines = [f"pad{i}" for i in range(10)] + ["STALE_OUTER", "ctx_inner", "target_old", "ctx2"]
+        (self.root / "shifted.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        patch = (
+            "--- a/shifted.txt\n"
+            "+++ b/shifted.txt\n"
+            "@@ -5,4 +5,4 @@\n"
+            " expected_top\n"
+            " ctx_inner\n"
+            "-target_old\n"
+            "+target_new\n"
+            " ctx2\n"
+        )
+        res = tool_apply_patch(patch, root_dir=self.root)
+        self.assertTrue(res.startswith("Patch aplicado"), res)
+        updated = (self.root / "shifted.txt").read_text(encoding="utf-8").splitlines()
+        self.assertIn("STALE_OUTER", updated)
+        self.assertIn("target_new", updated)
+        self.assertNotIn("target_old", updated)
+
+        # Fuzz=2 trims up to 2 stale outer context lines on both ends
+        (self.root / "fuzz2.txt").write_text(
+            "hdr0\nstale_a\nstale_b\ntarget_line\nstale_c\nstale_d\n",
+            encoding="utf-8",
+        )
+        fuzz2_patch = (
+            "--- a/fuzz2.txt\n"
+            "+++ b/fuzz2.txt\n"
+            "@@ -2,5 +2,5 @@\n"
+            " old_a\n"
+            " old_b\n"
+            "-target_line\n"
+            "+TARGET_OK\n"
+            " old_c\n"
+            " old_d\n"
+        )
+        self.assertTrue(tool_apply_patch(fuzz2_patch, root_dir=self.root).startswith("Patch aplicado"))
+        self.assertEqual(
+            (self.root / "fuzz2.txt").read_text(encoding="utf-8"),
+            "hdr0\nstale_a\nstale_b\nTARGET_OK\nstale_c\nstale_d\n",
+        )
+
+        # Ambiguous equidistant match must fail
+        (self.root / "ambig.txt").write_text("dup\nx\ndup\n", encoding="utf-8")
+        ambig_patch = (
+            "--- a/ambig.txt\n"
+            "+++ b/ambig.txt\n"
+            "@@ -2,1 +2,1 @@\n"
+            "-dup\n"
+            "+ONE\n"
+        )
+        res_ambig = tool_apply_patch(ambig_patch, root_dir=self.root)
+        self.assertIn("ambígua", res_ambig)
+        self.assertEqual((self.root / "ambig.txt").read_text(encoding="utf-8"), "dup\nx\ndup\n")
+
+        # Deletion line mismatch cannot be bypassed by fuzz
+        (self.root / "strict.txt").write_text("top\nactual\nbot\n", encoding="utf-8")
+        strict_patch = (
+            "--- a/strict.txt\n"
+            "+++ b/strict.txt\n"
+            "@@ -1,3 +1,3 @@\n"
+            " top\n"
+            "-wrong_del\n"
+            "+new_val\n"
+            " bot\n"
+        )
+        res_strict = tool_apply_patch(strict_patch, root_dir=self.root)
+        self.assertTrue(res_strict.startswith("ERRO:"))
+        self.assertEqual((self.root / "strict.txt").read_text(encoding="utf-8"), "top\nactual\nbot\n")
+
+    def test_zero_count_pure_insertions_start_mid_end(self) -> None:
+        (self.root / "ins.txt").write_text("L1\nL2\nL3\n", encoding="utf-8")
+        patch = (
+            "--- a/ins.txt\n"
+            "+++ b/ins.txt\n"
+            "@@ -0,0 +1,1 @@\n"
+            "+TOP\n"
+            "@@ -2,0 +4,1 @@\n"
+            "+MID\n"
+            "@@ -3,0 +6,1 @@\n"
+            "+BOT\n"
+        )
+        res = tool_apply_patch(patch, root_dir=self.root)
+        self.assertTrue(res.startswith("Patch aplicado"), res)
+        self.assertEqual((self.root / "ins.txt").read_text(encoding="utf-8"), "TOP\nL1\nL2\nMID\nL3\nBOT\n")
+
+    def test_preserves_crlf_lf_and_no_newline_at_eof(self) -> None:
+        (self.root / "crlf.txt").write_bytes(b"one\r\ntwo\r\nthree\r\n")
+        (self.root / "lf.txt").write_bytes(b"one\ntwo\nthree\n")
+        (self.root / "noeol.txt").write_bytes(b"first\nlast")
+
+        lf_patch = (
+            "--- a/crlf.txt\n"
+            "+++ b/crlf.txt\n"
+            "@@ -1,3 +1,3 @@\n"
+            " one\n"
+            "-two\n"
+            "+TWO\n"
+            " three\n"
+            "--- a/lf.txt\r\n"
+            "+++ b/lf.txt\r\n"
+            "@@ -1,3 +1,3 @@\r\n"
+            " one\r\n"
+            "-two\r\n"
+            "+TWO\r\n"
+            " three\r\n"
+            "--- a/noeol.txt\n"
+            "+++ b/noeol.txt\n"
+            "@@ -1,2 +1,2 @@\n"
+            " first\n"
+            "-last\n"
+            "\\ No newline at end of file\n"
+            "+LAST\n"
+            "\\ No newline at end of file\n"
+        )
+        res = tool_apply_patch(lf_patch, root_dir=self.root)
+        self.assertTrue(res.startswith("Patch aplicado"), res)
+        self.assertEqual((self.root / "crlf.txt").read_bytes(), b"one\r\nTWO\r\nthree\r\n")
+        self.assertEqual((self.root / "lf.txt").read_bytes(), b"one\nTWO\nthree\n")
+        self.assertEqual((self.root / "noeol.txt").read_bytes(), b"first\nLAST")
+
+    def test_empty_create_delete_and_rename(self) -> None:
+        (self.root / "old_empty.txt").write_bytes(b"")
+        (self.root / "src.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+
+        patch = (
+            "diff --git a/new_empty.txt b/new_empty.txt\n"
+            "new file mode 100644\n"
+            "index 0000000..e69de29\n"
+            "diff --git a/old_empty.txt b/old_empty.txt\n"
+            "deleted file mode 100644\n"
+            "--- a/old_empty.txt\n"
+            "+++ /dev/null\n"
+            "diff --git a/src.txt b/dst.txt\n"
+            "similarity index 80%\n"
+            "rename from src.txt\n"
+            "rename to dst.txt\n"
+            "--- a/src.txt\n"
+            "+++ b/dst.txt\n"
+            "@@ -1,2 +1,2 @@\n"
+            " alpha\n"
+            "-beta\n"
+            "+BETA\n"
+        )
+        res = tool_apply_patch(patch, root_dir=self.root)
+        self.assertTrue(res.startswith("Patch aplicado"), res)
+        self.assertEqual((self.root / "new_empty.txt").read_bytes(), b"")
+        self.assertFalse((self.root / "old_empty.txt").exists())
+        self.assertFalse((self.root / "src.txt").exists())
+        self.assertEqual((self.root / "dst.txt").read_text(encoding="utf-8"), "alpha\nBETA\n")
+
+    def test_blocks_outside_workspace_sensitive_files_and_symlinks(self) -> None:
+        outside_file = self.outside / "secret.txt"
+        outside_file.write_text("nope\n", encoding="utf-8")
+        (self.root / ".env").write_text("API_KEY=123\n", encoding="utf-8")
+        (self.root / ".git").mkdir()
+        (self.root / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+
+        sandbox = build_guardrails(GuardrailsConfig(root_dir=self.root))[0]
+
+        cases = [
+            f"--- /dev/null\n+++ {outside_file}\n@@ -0,0 +1 @@\n+x\n",
+            "--- /dev/null\n+++ b/../outside/evil.txt\n@@ -0,0 +1 @@\n+x\n",
+            "--- /dev/null\n+++ b/..\\outside\\evil.txt\n@@ -0,0 +1 @@\n+x\n",
+            "--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-API_KEY=123\n+API_KEY=456\n",
+            "--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-[core]\n+[evil]\n",
+            "--- a/../../etc/passwd\n+++ b/../../etc/passwd\n@@ BROKEN @@\n",
+        ]
+        for patch in cases:
+            self.assertFalse(sandbox.check_tool_call("apply_patch", {"patch": patch}).allowed)
+            res = tool_apply_patch(patch, root_dir=self.root)
+            self.assertTrue(res.startswith("ERRO:"), res)
+
+        link_target = _create_escaping_link(
+            self.root, self.outside, outside_file, "escape_file.txt", "escape_dir"
+        )
+        if link_target is not None:
+            rel_path = f"{link_target}/pwn.txt" if link_target == "escape_dir" else link_target
+            link_patch = f"--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1 @@\n+x\n"
+            self.assertFalse(sandbox.check_tool_call("apply_patch", {"patch": link_patch}).allowed)
+            self.assertTrue(tool_apply_patch(link_patch, root_dir=self.root).startswith("ERRO:"))
+
+    def test_rejects_duplicate_targets_binary_and_invalid_states(self) -> None:
+        (self.root / "existing.txt").write_text("line1\nline2\n", encoding="utf-8")
+
+        dup_patch = (
+            "--- a/existing.txt\n+++ b/existing.txt\n@@ -1 +1 @@\n-line1\n+L1\n"
+            "--- a/existing.txt\n+++ b/existing.txt\n@@ -2 +2 @@\n-line2\n+L2\n"
+        )
+        self.assertTrue(tool_apply_patch(dup_patch, root_dir=self.root).startswith("ERRO:"))
+        self.assertEqual((self.root / "existing.txt").read_text(encoding="utf-8"), "line1\nline2\n")
+
+        bin_patch = "diff --git a/a.bin b/a.bin\nBinary files a/a.bin and b/a.bin differ\n"
+        self.assertIn("binário", tool_apply_patch(bin_patch, root_dir=self.root))
+
+        create_exists = "--- /dev/null\n+++ b/existing.txt\n@@ -0,0 +1 @@\n+x\n"
+        self.assertIn("já existe", tool_apply_patch(create_exists, root_dir=self.root))
+
+        delete_partial = "--- a/existing.txt\n+++ /dev/null\n@@ -1,2 +1,1 @@\n line1\n-line2\n"
+        self.assertTrue(tool_apply_patch(delete_partial, root_dir=self.root).startswith("ERRO:"))
+        self.assertTrue((self.root / "existing.txt").exists())
+
+    def test_agent_integration_sandbox_redaction_and_undo_last_turn(self) -> None:
+        repo = self.root / "git_ws"
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True, capture_output=True)
+
+        (repo / "mod.py").write_text("v = 1\n", encoding="utf-8")
+        (repo / "gone.py").write_text("remove_me\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+        good_patch = (
+            "--- /dev/null\n"
+            "+++ b/added.py\n"
+            "@@ -0,0 +1 @@\n"
+            "+created = True\n"
+            "--- a/mod.py\n"
+            "+++ b/mod.py\n"
+            "@@ -1 +1 @@\n"
+            "-v = 1\n"
+            "+v = 2\n"
+            "--- a/gone.py\n"
+            "+++ /dev/null\n"
+            "@@ -1 +0,0 @@\n"
+            "-remove_me\n"
+        )
+        bad_patch = "--- /dev/null\n+++ b/../escaped_secret_AKIAIOSFODNN7EXAMPLE.txt\n@@ -0,0 +1 @@\n+bad\n"
+
+        provider = _SequenceProvider(
+            [
+                ModelResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(id="c_bad", name="apply_patch", args={"patch": bad_patch}),
+                        ToolCall(id="c_good", name="apply_patch", args={"patch": good_patch}),
+                    ],
+                ),
+                ModelResponse(content="Patched!", cost=0.01),
+            ]
+        )
+
+        approval_calls: list[str] = []
+
+        def approve_cb(name: str, args: dict) -> ApprovalDecision:
+            del args
+            approval_calls.append(name)
+            return ApprovalDecision(ApprovalAction.APPROVE)
+
+        agent = Agent(
+            model=provider,
+            guardrails=build_guardrails(GuardrailsConfig(root_dir=repo)),
+            tools=build_tools(repo),
+            tool_schemas=list(TOOL_SCHEMAS),
+            checkpointing=True,
+            workspace_dir=repo,
+            auto_approve=False,
+            approval_callback=approve_cb,
+        )
+
+        out = asyncio.run(agent.run("apply both"))
+        self.assertEqual(out, "Patched!")
+        # Sandbox blocked bad_patch before approval callback; only good_patch asked approval.
+        self.assertEqual(approval_calls, ["apply_patch"])
+        self.assertTrue((repo / "added.py").exists())
+        self.assertEqual((repo / "mod.py").read_text(encoding="utf-8"), "v = 2\n")
+        self.assertFalse((repo / "gone.py").exists())
+
+        # Secret token inside a failing apply_patch filename is redacted in tool output
+        secret_err = asyncio.run(
+            agent._execute_tool_call(
+                "apply_patch",
+                {
+                    "patch": (
+                        "--- a/missing_ghp_1234567890abcdefghij123456.txt\n"
+                        "+++ b/missing_ghp_1234567890abcdefghij123456.txt\n"
+                        "@@ -1 +1 @@\n-a\n+b\n"
+                    )
+                },
+            )
+        )
+        self.assertIn("[REDACTED]", secret_err)
+        self.assertNotIn("ghp_1234567890", secret_err)
+
+        undo_res = agent.undo_last_turn()
+        self.assertTrue(undo_res.ok, undo_res.message)
+        self.assertFalse((repo / "added.py").exists())
+        self.assertEqual((repo / "mod.py").read_text(encoding="utf-8"), "v = 1\n")
+        self.assertEqual((repo / "gone.py").read_text(encoding="utf-8"), "remove_me\n")
 
 
 if __name__ == "__main__":

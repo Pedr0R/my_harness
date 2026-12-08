@@ -7,6 +7,7 @@ from typing import Any
 
 from tools.common import IGNORED_DIRS, ToolHandler, ToolSpec, _truncate
 from tools.files import FILE_TOOL_SPECS, tool_read_file, tool_search_replace, tool_write_file
+from tools.patch import APPLY_PATCH_SPEC, tool_apply_patch
 from tools.search import SEARCH_TOOL_SPECS, tool_find_files, tool_grep, tool_list_dir
 from tools.shell import BASH_SPEC, tool_bash, tool_bash_async
 from tools.subagent import SPAWN_SUBAGENT_SPEC, tool_spawn_subagent
@@ -14,6 +15,7 @@ from tools.subagent import SPAWN_SUBAGENT_SPEC, tool_spawn_subagent
 ALL_TOOL_SPECS: tuple[ToolSpec, ...] = (
     BASH_SPEC,
     *FILE_TOOL_SPECS,
+    APPLY_PATCH_SPEC,
     *SEARCH_TOOL_SPECS,
     SPAWN_SUBAGENT_SPEC,
 )
@@ -68,6 +70,7 @@ def build_tools(root_dir: str | pathlib.Path | None = None) -> dict[str, ToolHan
 
 __all__ = [
     "ALL_TOOL_SPECS",
+    "APPLY_PATCH_SPEC",
     "APPROVAL_REQUIRED_TOOLS",
     "DEFAULT_PATH_TOOLS",
     "FILE_TOOLS",
@@ -79,6 +82,7 @@ __all__ = [
     "ToolSpec",
     "_truncate",
     "build_tools",
+    "tool_apply_patch",
     "tool_bash",
     "tool_bash_async",
     "tool_find_files",

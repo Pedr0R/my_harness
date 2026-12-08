@@ -169,11 +169,32 @@ def _format_preview(value: Any, max_preview: int = 120) -> str:
     return cleaned[: max_preview - 3] + "..."
 
 
+def _format_apply_patch_summary(patch_value: Any, *, include_counts: bool, max_preview: int) -> str:
+    raw_patch = patch_value if isinstance(patch_value, str) else str(patch_value)
+    from tools.patch import summarize_patch
+
+    summaries = summarize_patch(raw_patch)
+    if not summaries:
+        return _format_preview(raw_patch, max_preview)
+    if include_counts:
+        shown = [f"{s.kind} {s.path} (+{s.added}/-{s.removed})" for s in summaries[:5]]
+        if len(summaries) > 5:
+            shown.append(f"+{len(summaries) - 5} mais")
+        return _format_preview(", ".join(shown), max_preview)
+    noun = "arquivo" if len(summaries) == 1 else "arquivos"
+    names = ", ".join(s.path for s in summaries[:4])
+    if len(summaries) > 4:
+        names += f", +{len(summaries) - 4}"
+    return _format_preview(f"{len(summaries)} {noun}: {names}", max_preview)
+
+
 def _format_tool_event_args(tool_name: str, args: dict[str, Any], max_preview: int = 80) -> str:
     if tool_name == "bash":
         return _format_preview(args.get("cmd", ""), max_preview)
     if tool_name in ("write_file", "search_replace", "read_file"):
         return _format_preview(args.get("path", ""), max_preview)
+    if tool_name == "apply_patch":
+        return _format_apply_patch_summary(args.get("patch", ""), include_counts=False, max_preview=max_preview)
     pairs = ", ".join(f"{k}={_format_preview(v, max_preview)}" for k, v in args.items())
     return _format_preview(pairs, max_preview)
 
@@ -372,6 +393,11 @@ def format_approval_prompt(
     if tool_name == "search_replace":
         path_preview = _format_preview(args.get("path", ""), max_preview)
         return f"Executar [search_replace: '{path_preview}']? (s/n/a): "
+    if tool_name == "apply_patch":
+        patch_preview = _format_apply_patch_summary(
+            args.get("patch", ""), include_counts=True, max_preview=max_preview
+        )
+        return f"Executar [apply_patch: {patch_preview}]? (s/n/a): "
 
     pairs = ", ".join(f"{k}={_format_preview(v, max_preview)}" for k, v in args.items())
     preview = _format_preview(pairs, max_preview)

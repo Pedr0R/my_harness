@@ -18,7 +18,7 @@ from typing import Any, Mapping, Sequence
 APPROVAL_MODES: tuple[str, ...] = ("default", "acceptEdits", "plan", "auto")
 
 READ_ONLY_TOOLS: frozenset[str] = frozenset({"read_file", "grep", "list_dir", "find_files"})
-EDIT_TOOLS: frozenset[str] = frozenset({"write_file", "search_replace"})
+EDIT_TOOLS: frozenset[str] = frozenset({"write_file", "search_replace", "apply_patch"})
 PATH_TOOLS: frozenset[str] = frozenset(
     {"read_file", "write_file", "search_replace", "grep", "list_dir", "find_files"}
 )
@@ -338,6 +338,18 @@ def match_bash_pattern(
     return any(_match(seg, cleaned_pat) for seg in segments)
 
 
+def _extract_apply_patch_paths(args: Mapping[str, Any]) -> list[str]:
+    raw_patch = args.get("patch")
+    if not isinstance(raw_patch, str) or not raw_patch.strip():
+        return []
+    from tools.patch import PatchError, extract_patch_paths, extract_raw_header_paths
+
+    try:
+        return extract_patch_paths(raw_patch)
+    except PatchError:
+        return extract_raw_header_paths(raw_patch)
+
+
 @dataclass(frozen=True)
 class PermissionRule:
     """Regra individual de permissão com origem rastreável."""
@@ -373,6 +385,16 @@ class PermissionRule:
             raw_path = args.get("path")
             target = "." if raw_path is None else str(raw_path)
             return match_path_glob(target, self.pattern, workspace_dir=workspace_dir)
+
+        if tool_name == "apply_patch":
+            paths = _extract_apply_patch_paths(args)
+            if self.effect is PermissionEffect.ALLOW:
+                return bool(paths) and all(
+                    match_path_glob(p, self.pattern, workspace_dir=workspace_dir) for p in paths
+                )
+            if not paths:
+                return self.pattern in ("*", "**")
+            return any(match_path_glob(p, self.pattern, workspace_dir=workspace_dir) for p in paths)
 
         if self.pattern in ("*", "**"):
             return True
@@ -451,6 +473,13 @@ def suggest_permission_rule(
         raw_path = args.get("path")
         target = "." if raw_path is None else _normalize_path_for_glob(str(raw_path), workspace_dir=workspace_dir)
         return f"{tool_name}({target})"
+
+    if tool_name == "apply_patch":
+        paths = _extract_apply_patch_paths(args)
+        if len(paths) == 1:
+            target = _normalize_path_for_glob(paths[0], workspace_dir=workspace_dir)
+            return f"apply_patch({target})"
+        return "apply_patch"
 
     return tool_name
 
