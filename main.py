@@ -41,6 +41,10 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "PermissionManager": ("permissions", "PermissionManager"),
     "load_permissions": ("permissions", "load_permissions"),
     "suggest_permission_rule": ("permissions", "suggest_permission_rule"),
+    "emit_headless_error": ("headless", "emit_headless_error"),
+    "resolve_headless_prompt": ("headless", "resolve_headless_prompt"),
+    "run_headless": ("headless", "run_headless"),
+    "validate_headless_limits": ("headless", "validate_headless_limits"),
     "get_provider": ("providers", "get_provider"),
     "load_runtime_env": ("providers.env", "load_runtime_env"),
     "TOOL_SCHEMAS": ("tools", "TOOL_SCHEMAS"),
@@ -123,6 +127,7 @@ EXIT_COMMANDS = frozenset({"exit", "sair", "quit", "q"})
 
 _THEME_CHOICES = ("dark", "light", "colorblind", "ansi", "plain")
 _APPROVAL_MODE_CHOICES = ("default", "acceptEdits", "plan", "auto")
+_OUTPUT_FORMAT_CHOICES = ("text", "json", "stream-json")
 
 _APPROVAL_RESPONSE_MAP: dict[str, str] = {
     "": "reject",
@@ -537,7 +542,17 @@ class _VersionAction(argparse.Action):
 
 
 def _configure_utf8_streams() -> None:
-    """Reconfigura stdout/stderr para UTF-8 quando suportado pelo terminal."""
+    """Reconfigura stdin (não-TTY), stdout e stderr para UTF-8 quando suportado."""
+    stdin_stream = sys.stdin
+    if stdin_stream is not None:
+        isatty = getattr(stdin_stream, "isatty", None)
+        is_tty = bool(callable(isatty) and isatty())
+        reconfigure_in = getattr(stdin_stream, "reconfigure", None)
+        if not is_tty and callable(reconfigure_in):
+            try:
+                reconfigure_in(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):
@@ -685,6 +700,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Força saída em texto puro, sem cores ANSI nem molduras Unicode (equivale a NO_COLOR=1).",
+    )
+    parser.add_argument(
+        "-p",
+        "--print",
+        dest="print_prompt",
+        nargs="?",
+        const="",
+        default=None,
+        help="Executa um único prompt em modo headless não interativo (aceita texto ou stdin via pipe).",
+    )
+    parser.add_argument(
+        "--output-format",
+        dest="output_format",
+        choices=_OUTPUT_FORMAT_CHOICES,
+        default="text",
+        help="Formato de saída no modo headless: text, json ou stream-json (padrão: text).",
+    )
+    parser.add_argument(
+        "--max-turns",
+        dest="max_turns",
+        type=int,
+        default=None,
+        help="Limite máximo de turnos do agente.",
+    )
+    parser.add_argument(
+        "--max-cost",
+        dest="max_cost",
+        type=float,
+        default=None,
+        help="Limite máximo de custo estimado (em USD).",
     )
     return parser.parse_args(argv)
 
@@ -1011,6 +1056,8 @@ async def terminal_chat(
     ask_rules: list[str] | None = None,
     user_settings_path: str | pathlib.Path | None = None,
     project_settings_path: str | pathlib.Path | None = None,
+    max_turns: int | None = None,
+    max_cost: float | None = None,
 ) -> dict[str, Any]:
     import asyncio
     import contextlib
@@ -1053,6 +1100,11 @@ async def terminal_chat(
     instructions = f"{base_instructions}\n\n{discovered_ctx}" if discovered_ctx else base_instructions
     approval_lock = asyncio.Lock()
     effective_auto_approve = permission_manager.mode is perm_mod.ApprovalMode.AUTO
+    agent_kwargs: dict[str, Any] = {}
+    if max_turns is not None:
+        agent_kwargs["max_turns"] = max_turns
+    if max_cost is not None:
+        agent_kwargs["max_cost"] = max_cost
     agent = _attr("Agent")(
         name="SWE-Agent",
         model=provider,
@@ -1070,6 +1122,7 @@ async def terminal_chat(
             permission_manager=permission_manager,
         ),
         permission_manager=permission_manager,
+        **agent_kwargs,
     )
 
     if not checkpointing:
@@ -1312,22 +1365,36 @@ def cli(argv: list[str] | None = None) -> int:
         code = exc.code
         return code if isinstance(code, int) else 1
 
+    is_headless = cli_args.print_prompt is not None
+
+    def _emit_cli_error(message: str) -> int:
+        if is_headless:
+            _attr("emit_headless_error")(
+                message,
+                output_format=cli_args.output_format,
+                exit_code=1,
+            )
+        else:
+            print(message, file=sys.stderr)
+        return 1
+
+    if cli_args.max_turns is not None or cli_args.max_cost is not None:
+        try:
+            _attr("validate_headless_limits")(cli_args.max_turns, cli_args.max_cost)
+        except ValueError as exc:
+            return _emit_cli_error(f"Erro nos parâmetros: {exc}")
+
     if cli_args.cwd is not None:
         work_dir = pathlib.Path(cli_args.cwd).expanduser().resolve()
         if not work_dir.exists() or not work_dir.is_dir():
-            print(
-                f"Erro: diretório inválido em -C/--cwd: {cli_args.cwd}",
-                file=sys.stderr,
-            )
-            return 1
+            return _emit_cli_error(f"Erro: diretório inválido em -C/--cwd: {cli_args.cwd}")
     else:
         work_dir = pathlib.Path.cwd().resolve()
 
     try:
         _attr("load_runtime_env")(env_file=cli_args.env_file)
     except FileNotFoundError as exc:
-        print(f"Erro ao carregar arquivo de ambiente: {exc}", file=sys.stderr)
-        return 1
+        return _emit_cli_error(f"Erro ao carregar arquivo de ambiente: {exc}")
 
     sessions_dir: str | pathlib.Path = (
         cli_args.sessions_dir
@@ -1336,6 +1403,36 @@ def cli(argv: list[str] | None = None) -> int:
     )
 
     import asyncio
+
+    if is_headless:
+        try:
+            prompt = _attr("resolve_headless_prompt")(cli_args.print_prompt or "")
+        except ValueError as exc:
+            return _emit_cli_error(str(exc))
+
+        try:
+            result = asyncio.run(
+                _attr("run_headless")(
+                    prompt,
+                    output_format=cli_args.output_format,
+                    session_id=cli_args.session_id,
+                    sessions_dir=sessions_dir,
+                    disabled_guardrails=cli_args.disable_guardrail,
+                    checkpointing=cli_args.checkpointing,
+                    provider_name=cli_args.provider,
+                    model_name=cli_args.model,
+                    auto_approve=cli_args.auto_approve,
+                    workspace_dir=work_dir,
+                    max_turns=cli_args.max_turns,
+                    max_cost=cli_args.max_cost,
+                )
+            )
+        except KeyboardInterrupt:
+            print("\nSessão interrompida pelo usuário.", file=sys.stderr)
+            return 130
+        except Exception as exc:
+            return _emit_cli_error(_format_provider_error(exc))
+        return int(result.exit_code)
 
     try:
         asyncio.run(
@@ -1355,6 +1452,8 @@ def cli(argv: list[str] | None = None) -> int:
                 allow_rules=cli_args.allow_rules,
                 deny_rules=cli_args.deny_rules,
                 ask_rules=cli_args.ask_rules,
+                max_turns=cli_args.max_turns,
+                max_cost=cli_args.max_cost,
             )
         )
     except KeyboardInterrupt:

@@ -34,6 +34,7 @@ my_harness/
 ├── .env                # Chaves de API e configurações de ambiente
 ├── .sessions/          # Histórico persistido de sessões em JSON (ignorado no Git)
 ├── main.py             # Chat interativo e entrypoint CLI
+├── headless.py         # Modo headless não interativo (myhns -p) com saída estruturada
 ├── ui.py               # Identidade visual do terminal em stdlib (temas, card e tool rail)
 ├── permissions.py      # Regras persistentes (settings.json) e modos de aprovação HitL
 ├── agent.py            # Loop de execução, compactação e limites do agente
@@ -147,6 +148,29 @@ python main.py --plain
 Em terminais interativos (TTY), o tema padrão é `dark` (lilás pastel) e a preferência selecionada via `/theme` fica salva em `~/.myhns/config.json`. Para desativar cores ANSI e molduras Unicode, use `--plain` (`--no-color`) ou defina `NO_COLOR=1`.
 
 Também é possível controlar cada guardrail via variáveis de ambiente (`GUARDRAIL_PATH_SANDBOXING`, `GUARDRAIL_COMMAND_SAFETY`, `GUARDRAIL_SECRETS_REDACTION`, `GUARDRAIL_LOOP_DETECTION`) com `true`/`false`.
+
+### Modo Headless (`myhns -p`)
+
+Para scripts, CI e pipelines sem terminal interativo, execute um único prompt com `-p`/`--print`:
+
+```bash
+myhns -p "Explique a arquitetura do projeto"
+echo "Crie um resumo de README.md" | myhns -p --output-format json
+myhns -p "Corrija os testes" --auto-approve --output-format stream-json --max-turns 10 --max-cost 0.50
+myhns -p "Continue" --session last --output-format json
+myhns -p "Crie notes.txt e confirme o conteúdo." --provider replay --model tests/fixtures/sample_tool_session.json --auto-approve --output-format json
+```
+
+- **Formatos de saída (`--output-format`)**:
+  - `text` *(padrão)*: imprime apenas a resposta final do agente no `stdout`.
+  - `json`: imprime um único objeto JSON contendo `result`, `session_id`, `turns`, `cost`, `tool_calls` e `error`.
+  - `stream-json`: emite um evento `AgentEvent` JSON por linha (NDJSON) durante a execução.
+- **Segurança sem TTY**: chamadas de ferramentas com efeito colateral (`bash`, `write_file`, `search_replace`) são recusadas por padrão no modo headless, salvo quando `--auto-approve` (`-y`) é informado.
+- **Códigos de saída**:
+  - `0`: execução concluída com sucesso.
+  - `1`: erro de execução, parâmetros inválidos, sessão ausente ou falha de provedor.
+  - `2`: limite atingido (`--max-turns` ou `--max-cost`).
+  - `3`: ação recusada por falta de aprovação no modo não interativo.
 
 ### Permissões Persistentes (`settings.json`) e Modos de Aprovação
 
