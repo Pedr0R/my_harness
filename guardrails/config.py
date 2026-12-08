@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import os
 import pathlib
@@ -10,6 +11,14 @@ from guardrails.loop_detection import LoopDetectionGuardrail
 from guardrails.path_sandbox import PathSandboxingGuardrail
 from guardrails.secrets_redaction import SecretsRedactionGuardrail
 
+
+GUARDRAIL_NAMES: tuple[str, ...] = (
+    "path_sandboxing",
+    "command_safety",
+    "secrets_redaction",
+    "loop_detection",
+)
+GUARDRAIL_CHOICES: tuple[str, ...] = (*GUARDRAIL_NAMES, "all")
 
 _FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off", "n"})
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on", "y"})
@@ -46,6 +55,35 @@ class GuardrailsConfig:
             secrets_redaction=_parse_bool_env("GUARDRAIL_SECRETS_REDACTION", default=True),
             loop_detection=_parse_bool_env("GUARDRAIL_LOOP_DETECTION", default=True),
         )
+
+    @classmethod
+    def from_env_with_disabled(
+        cls,
+        disabled_guardrails: Sequence[str] | None = None,
+        *,
+        root_dir: str | pathlib.Path | None = None,
+    ) -> GuardrailsConfig:
+        """Carrega configuração do ambiente, aplica root_dir e valida flags de desabilitação."""
+        disabled = tuple(disabled_guardrails or ())
+        unknown = [name for name in disabled if name not in GUARDRAIL_CHOICES]
+        if unknown:
+            valid = ", ".join(GUARDRAIL_CHOICES)
+            raise ValueError(
+                f"Guardrail desconhecido: {', '.join(repr(u) for u in unknown)}. Opções: {valid}."
+            )
+
+        config = cls.from_env()
+        if root_dir is not None:
+            config.root_dir = pathlib.Path(root_dir).resolve()
+
+        disabled_set = set(disabled)
+        if "all" in disabled_set:
+            for name in GUARDRAIL_NAMES:
+                setattr(config, name, False)
+        else:
+            for name in disabled_set:
+                setattr(config, name, False)
+        return config
 
 
 def build_guardrails(config: GuardrailsConfig | None = None) -> list[BaseGuardrail]:
