@@ -556,6 +556,60 @@ class TestWebApiRoutesAndSettings(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_workspace_tree_excludes_sensitive_and_ignored_and_state_exposes_tools_and_branch(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                repo = root / "tree_repo"
+                repo.mkdir()
+                subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=True)
+                subprocess.run(
+                    ["git", "checkout", "-b", "feat/workbench"],
+                    cwd=repo,
+                    capture_output=True,
+                    check=True,
+                )
+                (repo / ".env").write_text("SECRET_KEY=do_not_expose\n", encoding="utf-8")
+                (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+                src_dir = repo / "src"
+                src_dir.mkdir()
+                (src_dir / "app.py").write_text("print('ok')\n", encoding="utf-8")
+                pycache_dir = repo / "__pycache__"
+                pycache_dir.mkdir()
+                (pycache_dir / "app.cpython-312.pyc").write_bytes(b"pyc")
+
+                controller = _make_controller(root, workspace_dir=repo, provider=_NamedProvider("gemini", "g1"))
+                async with _live_uvicorn_client(web_ui.create_app(controller)) as client:
+                    tree_res = await client.get("/api/workspace/tree")
+                    self.assertEqual(tree_res.status_code, 200)
+                    tree = tree_res.json()
+                    self.assertEqual(tree["root_name"], "tree_repo")
+                    self.assertEqual(tree["workspace"], str(repo.resolve()))
+
+                    top_names = [entry["name"] for entry in tree["entries"]]
+                    self.assertIn("src", top_names)
+                    self.assertIn("README.md", top_names)
+                    self.assertNotIn(".git", top_names)
+                    self.assertNotIn(".env", top_names)
+                    self.assertNotIn("__pycache__", top_names)
+
+                    src_entry = next(entry for entry in tree["entries"] if entry["name"] == "src")
+                    self.assertEqual(src_entry["kind"], "dir")
+                    self.assertEqual(src_entry["path"], "src")
+                    self.assertEqual(
+                        src_entry["children"],
+                        [{"name": "app.py", "path": "src/app.py", "kind": "file", "children": []}],
+                    )
+
+                    state = (await client.get("/api/state")).json()
+                    self.assertEqual(state["checkpoint"]["git_branch"], "feat/workbench")
+                    self.assertIsInstance(state["tools"], list)
+                    self.assertEqual(state["tools"], sorted(state["tools"]))
+                    self.assertIn("read_file", state["tools"])
+                    self.assertIn("bash", state["tools"])
+
+        asyncio.run(_run())
+
 
 class TestWebStreamingHitlSessionsAndUndo(unittest.TestCase):
     def test_streaming_tokens_and_read_tool_end_to_end(self) -> None:
@@ -616,11 +670,16 @@ class TestWebStreamingHitlSessionsAndUndo(unittest.TestCase):
                 tool_end = next(data for name, data in events if name == "tool_end")
                 self.assertFalse(tool_end["failed"])
                 self.assertIn("conteudo-verificado-42", tool_end["tool_output"])
+                self.assertIsInstance(tool_end["duration_ms"], int)
+                self.assertGreaterEqual(tool_end["duration_ms"], 0)
 
                 done_state = events[-1][1]["state"]
                 self.assertEqual(done_state["phase"], "idle")
                 self.assertEqual(done_state["metrics"]["interactions"], 1)
                 self.assertAlmostEqual(done_state["metrics"]["cost"], 0.03, places=5)
+                agent_entry = done_state["session"]["history"][-1]
+                self.assertIsInstance(agent_entry["tool_calls"][0]["duration_ms"], int)
+                self.assertGreaterEqual(agent_entry["tool_calls"][0]["duration_ms"], 0)
 
         asyncio.run(_run())
 

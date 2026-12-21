@@ -18,6 +18,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Literal
 import uuid
 import webbrowser
@@ -47,6 +48,7 @@ from session import (
     resolve_session_target,
     restore_session_data,
 )
+from tools.common import IGNORED_DIRS
 from workspace import _find_git_repo, is_sensitive_path
 
 
@@ -228,6 +230,84 @@ def build_tool_preview(
         kind="json",
         text=json.dumps(dict(tool_args), indent=2, ensure_ascii=False, default=str),
     )
+
+
+def _read_git_branch(workspace_dir: pathlib.Path) -> str | None:
+    repo_info = _find_git_repo(workspace_dir)
+    if repo_info is None:
+        return None
+    _, git_dir = repo_info
+    head_path = git_dir / "HEAD"
+    try:
+        raw = head_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if raw.startswith("ref: "):
+        ref = raw[5:].strip()
+        if ref.startswith("refs/heads/"):
+            return ref[len("refs/heads/") :]
+        return ref
+    return raw[:8] if raw else None
+
+
+def build_workspace_tree(
+    workspace_dir: pathlib.Path,
+    *,
+    max_depth: int = 3,
+    max_entries: int = 120,
+) -> list[dict[str, Any]]:
+    """Constrói uma árvore segura de arquivos do workspace respeitando sandbox e IGNORED_DIRS."""
+    root = pathlib.Path(workspace_dir).resolve()
+    if not root.is_dir():
+        return []
+
+    remaining = max_entries
+
+    def _walk(directory: pathlib.Path, depth: int) -> list[dict[str, Any]]:
+        nonlocal remaining
+        if depth > max_depth or remaining <= 0:
+            return []
+        try:
+            raw_children = list(directory.iterdir())
+        except OSError:
+            return []
+
+        raw_children.sort(key=lambda item: (not item.is_dir(), item.name.lower()))
+        nodes: list[dict[str, Any]] = []
+        for child in raw_children:
+            if remaining <= 0:
+                break
+            if child.name in IGNORED_DIRS or child.name == ".git":
+                continue
+            try:
+                resolved = child.resolve()
+            except OSError:
+                continue
+            if is_sensitive_path(resolved, root) is not None:
+                continue
+            rel_path = resolved.relative_to(root).as_posix()
+            remaining -= 1
+            if child.is_dir():
+                nodes.append(
+                    {
+                        "name": child.name,
+                        "path": rel_path,
+                        "kind": "dir",
+                        "children": _walk(child, depth + 1) if depth < max_depth else [],
+                    }
+                )
+            else:
+                nodes.append(
+                    {
+                        "name": child.name,
+                        "path": rel_path,
+                        "kind": "file",
+                        "children": [],
+                    }
+                )
+        return nodes
+
+    return _walk(root, 1)
 
 
 def _get_package_version() -> str:
@@ -523,6 +603,7 @@ class WebRuntimeController:
         }
         active_guardrails = sum(1 for enabled in guardrail_details.values() if enabled)
         history = [dict(entry) for entry in self.session_data["history"]]
+        registered_tools = sorted(self.agent.tools.keys()) if isinstance(self.agent.tools, Mapping) else []
         return {
             "version": _get_package_version(),
             "phase": self.phase.value,
@@ -537,6 +618,7 @@ class WebRuntimeController:
             "checkpoint": {
                 "status": self.checkpoint_status,
                 "available_undos": len(getattr(self.agent, "_checkpoints", [])),
+                "git_branch": _read_git_branch(self.workspace_dir),
             },
             "guardrails": {
                 "active": active_guardrails,
@@ -555,6 +637,7 @@ class WebRuntimeController:
                 "cost": float(self.agent.cost),
                 "max_cost": float(self.agent.max_cost),
             },
+            "tools": registered_tools,
             "session": {
                 "session_id": self.session_id,
                 "sessions_dir": str(self.sessions_dir),
@@ -751,6 +834,7 @@ class WebRuntimeController:
 
         collected_tools: list[dict[str, Any]] = []
         tools_by_id: dict[str, dict[str, Any]] = {}
+        tool_started_at: dict[str, float] = {}
         final_text = ""
         final_agent_name = self.agent.name
         had_final = False
@@ -788,15 +872,20 @@ class WebRuntimeController:
                             }
                             collected_tools.append(tool_record)
                             tools_by_id[call_id] = tool_record
+                            tool_started_at[call_id] = time.perf_counter()
                             await queue.put(("tool_start", dict(tool_record)))
                         elif event.type is EventType.TOOL_END:
                             tool_name = event.tool_name or "ferramenta"
                             call_id = event.tool_call_id or ""
                             tool_output = event.tool_output or ""
                             failed = _is_tool_output_failed(tool_output)
+                            started = tool_started_at.pop(call_id, None)
+                            duration_ms = round((time.perf_counter() - started) * 1000) if started is not None else None
                             if call_id in tools_by_id:
                                 tools_by_id[call_id]["tool_output"] = tool_output
                                 tools_by_id[call_id]["failed"] = failed
+                                if duration_ms is not None:
+                                    tools_by_id[call_id]["duration_ms"] = duration_ms
                             await queue.put(
                                 (
                                     "tool_end",
@@ -805,6 +894,7 @@ class WebRuntimeController:
                                         "tool_name": tool_name,
                                         "tool_output": tool_output,
                                         "failed": failed,
+                                        "duration_ms": duration_ms,
                                         "agent_name": event.agent_name or self.agent.name,
                                     },
                                 )
@@ -984,6 +1074,14 @@ def create_app(
     @app.get("/api/state")
     async def get_state() -> dict[str, Any]:
         return controller.snapshot()
+
+    @app.get("/api/workspace/tree")
+    async def get_workspace_tree() -> dict[str, Any]:
+        return {
+            "root_name": controller.workspace_dir.name or str(controller.workspace_dir),
+            "workspace": str(controller.workspace_dir),
+            "entries": build_workspace_tree(controller.workspace_dir),
+        }
 
     @app.get("/api/sessions")
     async def get_sessions() -> dict[str, Any]:
@@ -1308,6 +1406,7 @@ __all__ = [
     "WEB_THEME_NAMES",
     "WebRuntimeController",
     "build_tool_preview",
+    "build_workspace_tree",
     "cli",
     "create_app",
     "default_web_config_path",
