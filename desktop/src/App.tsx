@@ -160,7 +160,7 @@ export function App(): ReactElement {
 
           <Sidebar
             isOpen={mobileSidebarOpen} isStreaming={isStreaming} activeSessionId={activeSessionId}
-            sessions={sessions} metrics={metrics} checkpoint={checkpoint} provider={provider}
+            sessions={sessions} provider={provider}
             providerFeedback={providerFeedback} theme={theme}
             onCloseMobile={() => setMobileSidebarOpen(false)}
             onCreateNewSession={handleCreateNewSession} onSelectSession={handleSelectSession}
@@ -221,7 +221,7 @@ export function App(): ReactElement {
             <ChatTimeline
               history={history} liveTurn={liveTurn} hasPendingApproval={pendingApproval !== null} onNotify={notify}
               emptyState={
-                <EmptyState version={version} workspace={workspace} guardrails={guardrails} provider={provider} onSelectStarterPrompt={handleSelectStarterPrompt} />
+                <EmptyState version={version} onSelectStarterPrompt={handleSelectStarterPrompt} />
               }
             />
 
@@ -238,14 +238,14 @@ export function App(): ReactElement {
           <RightInspector
             isOpen={mobileInspectorOpen} workspaceTree={workspaceTree} tools={tools}
             activeToolName={pipeline.activeToolName} history={history} liveTurn={liveTurn}
-            metrics={metrics} onCloseMobile={() => setMobileInspectorOpen(false)}
+            onCloseMobile={() => setMobileInspectorOpen(false)}
             onRefreshWorkspaceTree={refreshWorkspaceTree} onInsertFilePath={handleInsertFilePath}
           />
         </div>
 
         <BottomStatusBar
-          phase={phase} metrics={metrics} guardrails={guardrails} provider={provider}
-          workspace={workspace} autoApprove={autoApprove} onToggleAutoApprove={toggleAutoApprove}
+          phase={phase} metrics={metrics} guardrails={guardrails}
+          autoApprove={autoApprove} onToggleAutoApprove={toggleAutoApprove}
         />
       </div>
       <ToastStack toasts={toasts} />

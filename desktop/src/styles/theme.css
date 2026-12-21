@@ -411,7 +411,7 @@ html, body, #root {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 12px;
   padding: 0 16px;
   background: var(--bg-elevated);
@@ -421,21 +421,37 @@ html, body, #root {
   font-variant-numeric: tabular-nums;
 }
 
-.bottom-bar-meta {
-  font-size: 11px;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
 .bottom-bar-tags {
-  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 7px;
   flex-shrink: 0;
+}
+
+.pill-meter {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.pill-meter-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--brand-cta), var(--accent));
+  border-radius: 999px;
+  transition: width 220ms ease;
+}
+
+.pill-meter-fill.is-warn {
+  background: var(--warning);
+}
+
+.pill-meter-fill.is-danger {
+  background: var(--error);
 }
 
 .guardrail-icon--ok {
@@ -816,44 +832,6 @@ html, body, #root {
   border-color: var(--brand-deep);
 }
 
-.sidebar-telemetry-footer {
-  margin-top: auto;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
-}
-
-.telemetry-footer-card {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 9px 10px;
-}
-
-.telemetry-kv-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11px;
-}
-
-.telemetry-kv-key {
-  color: var(--muted);
-  flex-shrink: 0;
-}
-
-.telemetry-kv-val {
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
 .btn {
   display: inline-flex;
   align-items: center;
@@ -1172,37 +1150,6 @@ html, body, #root {
   margin: 0 0 16px;
   color: var(--muted);
   font-size: 13px;
-}
-
-.empty-meta {
-  text-align: left;
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 10px 13px;
-  margin-bottom: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.empty-meta-row {
-  display: grid;
-  grid-template-columns: 88px minmax(0, 1fr);
-  gap: 8px;
-  font-size: 12px;
-}
-
-.empty-meta-key {
-  color: var(--brand);
-  font-weight: 600;
-}
-
-.empty-meta-val {
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .starter-chips {
@@ -2048,13 +1995,25 @@ html, body, #root {
   border: 1px solid var(--brand-deep);
 }
 
-.coupled-tools-list,
+.coupled-tools-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
 .action-history-list {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  max-height: 195px;
+  max-height: 220px;
   overflow-y: auto;
+}
+
+.inspector-section--grow {
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .coupled-tool-row {
@@ -2135,53 +2094,6 @@ html, body, #root {
   font-size: 10.5px;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
-}
-
-.metric-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.metric-labels {
-  display: flex;
-  justify-content: space-between;
-  font-size: 11.5px;
-}
-
-.metric-label {
-  color: var(--muted);
-}
-
-.metric-value {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-}
-
-.progress-track {
-  height: 5px;
-  width: 100%;
-  background: var(--bg-input);
-  border-radius: 999px;
-  overflow: hidden;
-  border: 1px solid var(--border);
-}
-
-.progress-fill {
-  height: 100%;
-  background: linear-gradient(90deg, var(--brand-cta), var(--accent));
-  border-radius: 999px;
-  transition: width 220ms ease;
-}
-
-.progress-fill.is-warn {
-  background: var(--warning);
-}
-
-.progress-fill.is-danger {
-  background: var(--error);
 }
 
 .toast-stack {

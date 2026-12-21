@@ -1,12 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ReactElement } from "react";
 import type {
-  HistoryEntry, LiveAssistantTurn, SessionMetrics,
+  HistoryEntry, LiveAssistantTurn,
   ToolCallRecord, WorkspaceTreeNode, WorkspaceTreeSnapshot,
 } from "../models/harnessTypes";
-import {
-  formatCostLimitUsd, formatCostUsd, formatDurationMs, summarizeToolArgs,
-} from "../services/diffFormatter";
+import { formatDurationMs, summarizeToolArgs } from "../services/diffFormatter";
 import {
   IconChevronDown, IconChevronRight, IconClose, IconEdit, IconFile,
   IconFolder, IconFolderOpen, IconLayers, IconRefresh, IconSearch,
@@ -20,7 +18,6 @@ export interface RightInspectorProps {
   readonly activeToolName: string | null;
   readonly history: readonly HistoryEntry[];
   readonly liveTurn: LiveAssistantTurn | null;
-  readonly metrics: SessionMetrics;
   readonly onCloseMobile: () => void;
   readonly onRefreshWorkspaceTree: () => void | Promise<void>;
   readonly onInsertFilePath: (relativePath: string) => void;
@@ -85,8 +82,9 @@ function renderToolIcon(name: string): ReactElement {
   return <IconWrench size={13} />;
 }
 
-function progressClass(percent: number): string {
-  return percent >= 95 ? "progress-fill is-danger" : percent >= 80 ? "progress-fill is-warn" : "progress-fill";
+function isDirExpanded(path: string, depth: number, toggledDirs: ReadonlySet<string>): boolean {
+  const expandedByDefault = depth === 0;
+  return toggledDirs.has(path) ? !expandedByDefault : expandedByDefault;
 }
 
 function renderTreeNodes(
@@ -98,7 +96,7 @@ function renderTreeNodes(
     const normalized = normalizePath(node.path);
     const paddingLeft = 8 + depth * 14;
     if (node.kind === "dir") {
-      const isExpanded = toggledDirs.has(node.path) ? depth !== 0 : depth === 0;
+      const isExpanded = isDirExpanded(node.path, depth, toggledDirs);
       return (
         <div key={node.path} className="tree-branch">
           <button type="button" className="tree-row tree-row--dir" style={{ paddingLeft }} aria-expanded={isExpanded} onClick={() => onToggleDir(node.path)}>
@@ -126,7 +124,7 @@ function renderTreeNodes(
 }
 
 export function RightInspector({
-  isOpen, workspaceTree, tools, activeToolName, history, liveTurn, metrics,
+  isOpen, workspaceTree, tools, activeToolName, history, liveTurn,
   onCloseMobile, onRefreshWorkspaceTree, onInsertFilePath,
 }: RightInspectorProps): ReactElement {
   const [toggledDirs, setToggledDirs] = useState<ReadonlySet<string>>(() => new Set());
@@ -138,13 +136,6 @@ export function RightInspector({
   const sessionTools = useMemo(() => collectSessionTools(history, liveTurn), [history, liveTurn]);
   const modifiedFiles = useMemo(() => buildModifiedFiles(sessionTools), [sessionTools]);
   const orderedTools = useMemo(() => sortToolsForDisplay(tools), [tools]);
-
-  const turnsLabel = metrics.maxTurns > 0 ? `${metrics.nTurns} / ${metrics.maxTurns}` : `${metrics.nTurns}`;
-  const turnPct = metrics.maxTurns > 0 ? Math.min(100, Math.round((metrics.nTurns / metrics.maxTurns) * 100)) : 0;
-  const costLabel = metrics.maxCost > 0
-    ? `${formatCostUsd(metrics.cost)} / ${formatCostLimitUsd(metrics.maxCost)}`
-    : formatCostUsd(metrics.cost);
-  const costPct = metrics.maxCost > 0 ? Math.min(100, Math.round((metrics.cost / metrics.maxCost) * 100)) : 0;
 
   function handleToggleDir(dirPath: string): void {
     setToggledDirs((prev) => {
@@ -169,7 +160,7 @@ export function RightInspector({
 
       <section className="inspector-section" aria-label="Arquivos do workspace">
         <div className="section-header">
-          <h2 className="section-title">Workspace &amp; Ferramentas</h2>
+          <h2 className="section-title">Workspace &amp; Arquivos</h2>
           <button type="button" className="inspector-icon-action" disabled={refreshing} title="Atualizar árvore de arquivos" aria-label="Atualizar árvore de arquivos" onClick={() => { void handleRefresh(); }}><IconRefresh size={13} /></button>
         </div>
         <div className="workspace-tree-card">
@@ -201,7 +192,7 @@ export function RightInspector({
         </div>
       </section>
 
-      <section className="inspector-section" aria-label="Histórico de ações">
+      <section className="inspector-section inspector-section--grow" aria-label="Histórico de ações">
         <div className="section-header"><h2 className="section-title">Histórico de Ações</h2><span className="section-meta">{sessionTools.length}</span></div>
         <div className="action-history-list">
           {sessionTools.length === 0 ? <div className="inspector-empty">Nenhuma ferramenta executada ainda</div> : sessionTools.map((tool, index) => {
@@ -217,27 +208,6 @@ export function RightInspector({
               </div>
             );
           })}
-        </div>
-      </section>
-
-      <section className="inspector-section" aria-label="Métricas da sessão">
-        <div className="section-header">
-          <h2 className="section-title">Métricas</h2>
-          <span className="section-meta">{metrics.interactions} msg</span>
-        </div>
-        <div className="card inspector-metrics-card">
-          <div className="metric-row">
-            <div className="metric-labels"><span className="metric-label">Turnos</span><span className="metric-value">{turnsLabel}</span></div>
-            <div className="progress-track" role="progressbar" aria-label="Progresso de turnos" aria-valuenow={turnPct} aria-valuemin={0} aria-valuemax={100}>
-              <div className={progressClass(turnPct)} style={{ width: `${turnPct}%` }} />
-            </div>
-          </div>
-          <div className="metric-row">
-            <div className="metric-labels"><span className="metric-label">Custo</span><span className="metric-value">{costLabel}</span></div>
-            <div className="progress-track" role="progressbar" aria-label="Progresso de custo" aria-valuenow={costPct} aria-valuemin={0} aria-valuemax={100}>
-              <div className={progressClass(costPct)} style={{ width: `${costPct}%` }} />
-            </div>
-          </div>
         </div>
       </section>
     </aside>

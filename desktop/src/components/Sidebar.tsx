@@ -2,10 +2,8 @@ import { useEffect, useState } from "react";
 import type { FormEvent, ReactElement } from "react";
 import {
   WEB_THEMES,
-  type CheckpointSummary,
   type ProviderSummary,
   type SavedSessionMeta,
-  type SessionMetrics,
   type WebTheme,
 } from "../models/harnessTypes";
 import { formatCostUsd } from "../services/diffFormatter";
@@ -21,8 +19,6 @@ export interface SidebarProps {
   readonly isStreaming: boolean;
   readonly activeSessionId: string;
   readonly sessions: readonly SavedSessionMeta[];
-  readonly metrics: SessionMetrics;
-  readonly checkpoint: CheckpointSummary;
   readonly provider: ProviderSummary;
   readonly providerFeedback: ProviderFeedback | null;
   readonly theme: WebTheme;
@@ -34,9 +30,8 @@ export interface SidebarProps {
 }
 
 export function Sidebar({
-  isOpen, isStreaming, activeSessionId, sessions, metrics, checkpoint,
-  provider, providerFeedback, theme, onCloseMobile, onCreateNewSession,
-  onSelectSession, onApplyProvider, onUpdateTheme,
+  isOpen, isStreaming, activeSessionId, sessions, provider, providerFeedback,
+  theme, onCloseMobile, onCreateNewSession, onSelectSession, onApplyProvider, onUpdateTheme,
 }: SidebarProps): ReactElement {
   const availableProviders =
     provider.availableProviders.length > 0 ? provider.availableProviders : [provider.name || "gemini"];
@@ -54,11 +49,6 @@ export function Sidebar({
   useEffect(() => {
     setModelInput(provider.model);
   }, [provider.model]);
-
-  const turnsLabel = metrics.maxTurns > 0 ? `${metrics.nTurns} / ${metrics.maxTurns}` : `${metrics.nTurns}`;
-  const gitBase = checkpoint.gitBranch || checkpoint.status;
-  const gitLabel = checkpoint.availableUndos > 0 ? `${gitBase} (${checkpoint.availableUndos} undo)` : gitBase;
-  const providerModelLabel = [provider.name, provider.model].filter(Boolean).join(" · ") || "-";
 
   async function handleProviderSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -157,24 +147,6 @@ export function Sidebar({
               </button>
             );
           })}
-        </div>
-      </section>
-
-      <section className="sidebar-telemetry-footer" aria-label="Telemetria do harness">
-        <div className="telemetry-footer-card" data-testid="metrics-card">
-          <h2 className="section-title">Telemetria do Harness</h2>
-          <div className="telemetry-kv-row">
-            <span className="telemetry-kv-key">Turnos: <strong className="mono">{turnsLabel}</strong></span>
-            <span className="telemetry-kv-val mono">Custo: {formatCostUsd(metrics.cost)}</span>
-          </div>
-          <div className="telemetry-kv-row">
-            <span className="telemetry-kv-key">Git</span>
-            <span className="telemetry-kv-val mono" title={gitLabel}>{gitLabel}</span>
-          </div>
-          <div className="telemetry-kv-row">
-            <span className="telemetry-kv-key">Model</span>
-            <span className="telemetry-kv-val mono" title={providerModelLabel}>{providerModelLabel}</span>
-          </div>
         </div>
       </section>
     </aside>

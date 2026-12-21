@@ -3,7 +3,6 @@ import type { ReactElement } from "react";
 import {
   GUARDRAIL_KEYS,
   type GuardrailsSummary,
-  type ProviderSummary,
   type RunPhase,
   type SessionMetrics,
 } from "../models/harnessTypes";
@@ -14,8 +13,6 @@ export interface BottomStatusBarProps {
   readonly phase: RunPhase;
   readonly metrics: SessionMetrics;
   readonly guardrails: GuardrailsSummary;
-  readonly provider: ProviderSummary;
-  readonly workspace: string;
   readonly autoApprove: boolean;
   readonly onToggleAutoApprove: () => Promise<void>;
 }
@@ -54,19 +51,16 @@ function renderPhaseIndicator(phase: RunPhase): ReactElement {
   }
 }
 
-function extractWorkspaceBasename(workspace: string): string {
-  const cleaned = workspace.replace(/[\\/]+$/, "");
-  if (!cleaned) return "";
-  const segments = cleaned.split(/[\\/]/);
-  return segments[segments.length - 1] ?? cleaned;
+function meterFillClass(percent: number): string {
+  if (percent >= 95) return "pill-meter-fill is-danger";
+  if (percent >= 80) return "pill-meter-fill is-warn";
+  return "pill-meter-fill";
 }
 
 export function BottomStatusBar({
   phase,
   metrics,
   guardrails,
-  provider,
-  workspace,
   autoApprove,
   onToggleAutoApprove,
 }: BottomStatusBarProps): ReactElement {
@@ -96,11 +90,10 @@ export function BottomStatusBar({
     ? `${formatCostUsd(metrics.cost)} / ${formatCostLimitUsd(metrics.maxCost)}`
     : formatCostUsd(metrics.cost);
   const turnsText = metrics.maxTurns > 0 ? `${metrics.nTurns}/${metrics.maxTurns}` : `${metrics.nTurns}`;
+  const turnPct = metrics.maxTurns > 0 ? Math.min(100, Math.round((metrics.nTurns / metrics.maxTurns) * 100)) : 0;
+  const costPct = metrics.maxCost > 0 ? Math.min(100, Math.round((metrics.cost / metrics.maxCost) * 100)) : 0;
   const guardrailsLabel = `${guardrails.active}/${guardrails.total} ativos`;
   const allGuardrailsActive = guardrails.active === guardrails.total;
-  const providerLabel = [provider.name, provider.model].filter(Boolean).join(" / ");
-  const workspaceBasename = extractWorkspaceBasename(workspace);
-  const leftMetaText = [workspaceBasename, providerLabel].filter(Boolean).join(" · ") || "my-harness";
 
   async function handleToggleAutoApprove(): Promise<void> {
     if (togglingAutoApprove) return;
@@ -113,18 +106,38 @@ export function BottomStatusBar({
   }
 
   return (
-    <footer className="bottom-status-bar" aria-label="Barra de status e telemetria">
-      <div className="bottom-bar-meta mono" title={workspace || providerLabel}>
-        {leftMetaText}
-      </div>
-
-      <div className="bottom-bar-tags">
-        <span className="telemetry-pill mono" title="Custo acumulado na sessão">
-          <span className="telemetry-pill-key">Cost:</span> {costText}
+    <footer className="bottom-status-bar" aria-label="Telemetria e status da sessão">
+      <div className="bottom-bar-tags" data-testid="metrics-card">
+        <span className="telemetry-pill mono" title="Interações na sessão">
+          <span className="telemetry-pill-key">Msgs:</span> {metrics.interactions}
         </span>
 
         <span className="telemetry-pill mono" title="Turnos utilizados na sessão">
           <span className="telemetry-pill-key">Turns:</span> {turnsText}
+          <span
+            className="pill-meter"
+            role="progressbar"
+            aria-label="Progresso de turnos"
+            aria-valuenow={turnPct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
+            <span className={meterFillClass(turnPct)} style={{ width: `${turnPct}%` }} />
+          </span>
+        </span>
+
+        <span className="telemetry-pill mono" title="Custo acumulado na sessão">
+          <span className="telemetry-pill-key">Cost:</span> {costText}
+          <span
+            className="pill-meter"
+            role="progressbar"
+            aria-label="Progresso de custo"
+            aria-valuenow={costPct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
+            <span className={meterFillClass(costPct)} style={{ width: `${costPct}%` }} />
+          </span>
         </span>
 
         <div className="popover-anchor" ref={guardrailsAnchorRef}>
