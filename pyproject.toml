@@ -15,17 +15,26 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+web = [
+    "fastapi",
+    "uvicorn",
+]
 dev = [
+    "fastapi",
     "pytest",
     "ruff",
+    "uvicorn",
 ]
 
 [project.scripts]
 myhns = "main:cli"
 
 [tool.setuptools]
-py-modules = ["main", "agent", "session", "workspace", "ui", "headless", "permissions", "runtime"]
-packages = ["providers", "tools", "guardrails"]
+py-modules = ["main", "agent", "session", "workspace", "ui", "headless", "permissions", "runtime", "web_ui"]
+packages = ["providers", "tools", "guardrails", "web_assets"]
+
+[tool.setuptools.package-data]
+web_assets = ["index.html", "styles.css", "app.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

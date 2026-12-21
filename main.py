@@ -1411,8 +1411,30 @@ def cli(argv: list[str] | None = None) -> int:
     """Entrypoint síncrono da CLI global `myhns` e de `python main.py`."""
     _configure_utf8_streams()
 
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args and raw_args[0] == "web":
+        try:
+            web_mod = _load_sibling_module("web_ui")
+            return int(web_mod.cli(raw_args[1:]))
+        except ModuleNotFoundError as exc:
+            missing = (exc.name or "").split(".", 1)[0]
+            if missing not in {"fastapi", "uvicorn"}:
+                text = str(exc)
+                for dep in ("fastapi", "uvicorn"):
+                    if dep in text:
+                        missing = dep
+                        break
+            if missing in {"fastapi", "uvicorn"}:
+                print(
+                    f"Erro: dependência opcional '{missing}' não instalada para a interface web.\n"
+                    'Instale com: pip install "my-harness[web]"',
+                    file=sys.stderr,
+                )
+                return 1
+            raise
+
     try:
-        cli_args = parse_args(argv)
+        cli_args = parse_args(raw_args)
     except SystemExit as exc:
         code = exc.code
         return code if isinstance(code, int) else 1
