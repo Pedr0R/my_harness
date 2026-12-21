@@ -6,7 +6,7 @@ import argparse
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
 import contextlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 import difflib
 from enum import Enum
@@ -384,6 +384,8 @@ class WebRuntimeController:
         self._default_cost: float = self.agent.max_cost
         self.provider_name: str = _infer_provider_name(self.agent.model, options.provider_name)
 
+        self._agent_cls = agent_cls
+        self._uses_default_sessions_dir = options.sessions_dir is None
         self.sessions_dir: pathlib.Path = (
             pathlib.Path(options.sessions_dir).expanduser().resolve()
             if options.sessions_dir is not None
@@ -634,6 +636,60 @@ class WebRuntimeController:
         self.provider_name = _infer_provider_name(new_provider, cleaned)
         return self.snapshot()
 
+    def switch_workspace(self, workspace_dir: str) -> dict[str, Any]:
+        self._ensure_idle()
+        cleaned = workspace_dir.strip() if isinstance(workspace_dir, str) else ""
+        if not cleaned:
+            raise ValueError("Caminho do workspace não pode ser vazio.")
+        target = pathlib.Path(cleaned).expanduser().resolve()
+        if not target.exists() or not target.is_dir():
+            raise ValueError(f"Diretório de workspace inválido: {workspace_dir!r}.")
+
+        next_options = replace(
+            self.options,
+            workspace_dir=target,
+            provider=self.agent.model,
+            provider_name=self.provider_name,
+            model_name=self.model_name or None,
+            session_id=None,
+            sessions_dir=None if self._uses_default_sessions_dir else self.options.sessions_dir,
+            auto_approve=bool(self.agent.auto_approve),
+            approval_mode=self.permission_manager.mode.value,
+        )
+        next_runtime = bootstrap_runtime(
+            next_options,
+            agent_name="SWE-Agent",
+            approval_callback_factory=self._build_approval_callback,
+            provider_factory=self._provider_factory,
+            agent_cls=self._agent_cls,
+        )
+        next_sessions_dir = (
+            pathlib.Path(next_options.sessions_dir).expanduser().resolve()
+            if next_options.sessions_dir is not None
+            else resolve_default_sessions_dir(next_runtime.workspace_dir)
+        )
+        new_id = generate_session_id(next_sessions_dir)
+        _, target_file = resolve_session_path(next_sessions_dir, new_id)
+
+        self.options = next_options
+        self._runtime = next_runtime
+        self.workspace_dir = next_runtime.workspace_dir
+        self.agent = next_runtime.agent
+        self.guardrails_config = next_runtime.guardrails_config
+        self.permission_manager = next_runtime.permission_manager
+        self.permission_errors = list(next_runtime.permission_errors)
+        self.sessions_dir = next_sessions_dir
+        self.session_data = _build_session_data(new_id)
+        self.session_path = target_file
+        apply_relative_budgets(
+            self.agent,
+            max_turns=self.options.max_turns,
+            max_cost=self.options.max_cost,
+            default_turns=self._default_turns,
+            default_cost=self._default_cost,
+        )
+        return self.snapshot()
+
     def undo_last_turn(self) -> dict[str, Any]:
         self._ensure_idle()
         result = self.agent.undo_last_turn()
@@ -868,6 +924,10 @@ class _ProviderSwitchRequest(BaseModel):
     model: str | None = None
 
 
+class _WorkspaceSwitchRequest(BaseModel):
+    workspace: str
+
+
 def create_app(
     controller: WebRuntimeController,
     *,
@@ -892,19 +952,34 @@ def create_app(
             )
         return FileResponse(index_path)
 
-    @app.get("/static/{filename:path}")
-    async def static_asset(filename: str) -> FileResponse:
+    def _serve_asset(base_dir: pathlib.Path, filename: str) -> FileResponse:
         if not filename or filename.startswith("/") or "\\" in filename:
             raise HTTPException(status_code=400, detail="Caminho estático inválido.")
         parts = pathlib.PurePosixPath(filename).parts
         if any(part in ("", ".", "..") for part in parts):
             raise HTTPException(status_code=400, detail="Caminho estático inválido.")
-        candidate = (resolved_static_dir / pathlib.Path(*parts)).resolve()
-        if not candidate.is_relative_to(resolved_static_dir) or candidate == resolved_static_dir:
+        candidate = (base_dir / pathlib.Path(*parts)).resolve()
+        if not candidate.is_relative_to(base_dir) or candidate == base_dir:
             raise HTTPException(status_code=400, detail="Caminho estático fora do diretório permitido.")
         if not candidate.is_file():
             raise HTTPException(status_code=404, detail="Arquivo estático não encontrado.")
         return FileResponse(candidate)
+
+    @app.get("/static/{filename:path}")
+    async def static_asset(filename: str) -> FileResponse:
+        return _serve_asset(resolved_static_dir, filename)
+
+    @app.get("/assets/{filename:path}")
+    async def bundled_asset(filename: str) -> FileResponse:
+        return _serve_asset(resolved_static_dir / "assets", filename)
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "phase": controller.phase.value,
+            "version": _get_package_version(),
+        }
 
     @app.get("/api/state")
     async def get_state() -> dict[str, Any]:
@@ -989,6 +1064,16 @@ def create_app(
         except RuntimeBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "state": state}
+
+    @app.post("/api/settings/workspace")
+    async def update_workspace(payload: _WorkspaceSwitchRequest) -> dict[str, Any]:
+        try:
+            state = controller.switch_workspace(payload.workspace)
+        except RuntimeBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, ProviderInitError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "state": state}
 

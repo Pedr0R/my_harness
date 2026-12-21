@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import pathlib
+import re
 import socket
 import subprocess
 import sys
@@ -325,22 +326,28 @@ class TestWebApiRoutesAndSettings(unittest.TestCase):
                     self.assertEqual(index_res.status_code, 200)
                     self.assertIn("<html", index_res.text.lower())
 
-                    js_res = await client.get("/static/app.js")
-                    self.assertEqual(js_res.status_code, 200)
-                    self.assertTrue(len(js_res.text) > 0)
-
-                    css_res = await client.get("/static/styles.css")
-                    self.assertEqual(css_res.status_code, 200)
-                    self.assertTrue(len(css_res.text) > 0)
+                    asset_refs = re.findall(r'(?:src|href)="(/assets/[^"]+)"', index_res.text)
+                    self.assertTrue(any(ref.endswith(".js") for ref in asset_refs), msg=index_res.text)
+                    self.assertTrue(any(ref.endswith(".css") for ref in asset_refs), msg=index_res.text)
+                    for ref in asset_refs:
+                        asset_res = await client.get(ref)
+                        self.assertEqual(asset_res.status_code, 200, msg=ref)
+                        self.assertTrue(len(asset_res.text) > 0, msg=ref)
 
                     traversal_res = await client.get("/static/..%2Fmain.py")
                     self.assertEqual(traversal_res.status_code, 400)
+
+                    asset_traversal_res = await client.get("/assets/..%2F..%2Fmain.py")
+                    self.assertEqual(asset_traversal_res.status_code, 400)
 
                     backslash_res = await client.get("/static/..\\main.py")
                     self.assertEqual(backslash_res.status_code, 400)
 
                     missing_res = await client.get("/static/nonexistent-asset.js")
                     self.assertEqual(missing_res.status_code, 404)
+
+                    missing_asset_res = await client.get("/assets/nonexistent-bundle.js")
+                    self.assertEqual(missing_asset_res.status_code, 404)
 
         asyncio.run(_run())
 
@@ -509,6 +516,43 @@ class TestWebApiRoutesAndSettings(unittest.TestCase):
                     state = (await client.get("/api/state")).json()
                     self.assertEqual(state["provider"]["name"], "openai")
                     self.assertEqual(state["provider"]["model"], "gpt-test-mini")
+
+        asyncio.run(_run())
+
+    def test_health_endpoint_and_workspace_switching(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                ws_one = root / "ws_one"
+                ws_two = root / "ws_two"
+                ws_one.mkdir()
+                ws_two.mkdir()
+
+                controller = _make_controller(root, workspace_dir=ws_one, provider=_NamedProvider("gemini", "g1"))
+                async with _live_uvicorn_client(web_ui.create_app(controller)) as client:
+                    health_res = await client.get("/api/health")
+                    self.assertEqual(health_res.status_code, 200)
+                    health = health_res.json()
+                    self.assertTrue(health["ok"])
+                    self.assertEqual(health["phase"], "idle")
+
+                    switch_res = await client.post(
+                        "/api/settings/workspace",
+                        json={"workspace": str(ws_two)},
+                    )
+                    self.assertEqual(switch_res.status_code, 200)
+                    switched = switch_res.json()
+                    self.assertTrue(switched["ok"])
+                    self.assertEqual(switched["state"]["workspace"], str(ws_two.resolve()))
+
+                    bad_res = await client.post(
+                        "/api/settings/workspace",
+                        json={"workspace": str(root / "does_not_exist")},
+                    )
+                    self.assertEqual(bad_res.status_code, 400)
+
+                    state = (await client.get("/api/state")).json()
+                    self.assertEqual(state["workspace"], str(ws_two.resolve()))
 
         asyncio.run(_run())
 
