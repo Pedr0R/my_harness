@@ -112,7 +112,8 @@
 }
 
 html,
-body {
+body,
+#root {
   margin: 0;
   padding: 0;
   height: 100%;
@@ -219,7 +220,8 @@ body {
 .brand-text {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .brand-title {
@@ -243,6 +245,19 @@ body {
   border: 1px solid var(--border);
   padding: 1px 6px;
   border-radius: 999px;
+}
+
+.desktop-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--accent);
+  background: var(--surface-active);
+  border: 1px solid var(--brand-deep);
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
 }
 
 .icon-btn.sidebar-close-btn {
@@ -694,6 +709,11 @@ body {
   font-size: 12px;
 }
 
+.workspace-pill--desktop {
+  max-width: 420px;
+  padding-right: 5px;
+}
+
 .pill-dot {
   color: var(--accent);
   flex-shrink: 0;
@@ -704,6 +724,32 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text);
+}
+
+.workspace-pick-btn {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--brand);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 8px;
+  margin-left: 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.workspace-pick-btn:hover:not(:disabled) {
+  background: var(--surface-active);
+  border-color: var(--brand-deep);
+  color: var(--text);
+}
+
+.workspace-pick-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .status-pill {
@@ -779,6 +825,11 @@ body {
 .toggle-pill:hover {
   border-color: var(--brand-deep);
   color: var(--text);
+}
+
+.toggle-pill:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .toggle-indicator {
@@ -1729,8 +1780,9 @@ body {
     padding-right: 14px;
   }
 
-  .workspace-pill {
-    max-width: 200px;
+  .workspace-pill,
+  .workspace-pill--desktop {
+    max-width: 220px;
   }
 
   .msg-user {
