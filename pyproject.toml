@@ -34,7 +34,7 @@ py-modules = ["main", "agent", "session", "workspace", "ui", "headless", "permis
 packages = ["providers", "tools", "guardrails", "web_assets"]
 
 [tool.setuptools.package-data]
-web_assets = ["index.html", "styles.css", "app.js"]
+web_assets = ["index.html", "assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

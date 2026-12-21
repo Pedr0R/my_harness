@@ -207,6 +207,32 @@ O `myhns` carrega regras persistentes do usuário em `~/.myhns/settings.json` e 
 - **Guardrails intactos**: `command_safety` e `path_sandboxing` continuam bloqueando comandos destrutivos e caminhos fora do workspace ou arquivos sensíveis mesmo quando permitidos por regras `allow` ou modo `auto`.
 - **Tolerância a JSON inválido**: erros de sintaxe ou esquema inválido em `settings.json` exibem aviso claro sem derrubar a CLI.
 
+### Interface Web e App Desktop Electron (`myhns web` / `desktop/`)
+
+A interface visual usa React 19 + TypeScript (Vite) em `desktop/` compilada para `web_assets/`, compartilhada entre o servidor web local (`web_ui.py`) e o app desktop Electron.
+
+Instale as dependências opcionais do backend web e execute no navegador:
+
+```bash
+pip install -e ".[web]"
+myhns web --host 127.0.0.1 --port 8000
+```
+
+Para rodar o app desktop Electron (gerencia automaticamente o backend Python local e adiciona seletor nativo de pasta de workspace):
+
+```bash
+cd desktop
+npm install
+npm start
+```
+
+Em desenvolvimento com hot-reload do Vite:
+
+```bash
+cd desktop
+npm run electron:dev
+```
+
 ### Testes Unitários e Lint:
 
 Instale as dependências de desenvolvimento (`pytest` e `ruff`) e execute a suíte (nenhuma chave de API é necessária):
