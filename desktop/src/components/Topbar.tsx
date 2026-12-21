@@ -1,81 +1,88 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import {
   GUARDRAIL_KEYS,
-  type CheckpointSummary,
+  PIPELINE_STAGES,
+  type ExecutionPipelineState,
   type GuardrailsSummary,
-  type ProviderSummary,
+  type PipelineStageKey,
+  type RunPhase,
+  type SessionMetrics,
 } from "../models/harnessTypes";
+import { formatCostLimitUsd, formatCostUsd } from "../services/diffFormatter";
+import { RigMascot } from "./RigMascot";
 
 export interface TopbarProps {
+  readonly version: string;
   readonly workspace: string;
-  readonly provider: ProviderSummary;
-  readonly checkpoint: CheckpointSummary;
+  readonly phase: RunPhase;
+  readonly pipeline: ExecutionPipelineState;
+  readonly metrics: SessionMetrics;
   readonly guardrails: GuardrailsSummary;
   readonly autoApprove: boolean;
   readonly isBusy: boolean;
   readonly isDesktop: boolean;
-  readonly undoPopoverOpen: boolean;
-  readonly onUndoPopoverOpenChange: (open: boolean) => void;
   readonly onOpenSidebar: () => void;
-  readonly onExecuteUndo: () => Promise<void>;
   readonly onToggleAutoApprove: () => Promise<void>;
   readonly onSwitchWorkspace: (workspace: string) => Promise<void>;
 }
 
-function checkpointDotClass(status: CheckpointSummary["status"]): string {
-  switch (status) {
-    case "ativo":
-      return "status-dot status-dot--ok";
-    case "desabilitado":
-      return "status-dot status-dot--warn";
-    case "indisponível":
-      return "status-dot status-dot--error";
+function formatStageLabel(stage: PipelineStageKey, activeToolName: string | null): string {
+  switch (stage) {
+    case "prompt":
+      return "User: Prompt";
+    case "thought":
+      return "Thought";
+    case "tool":
+      return activeToolName ? `⚡ Tool: ${activeToolName}` : "⚡ Tool";
+    case "verification":
+      return "Verification";
+    case "completed":
+      return "Completed";
     default: {
-      const _exhaustive: never = status;
+      const _exhaustive: never = stage;
+      return _exhaustive;
+    }
+  }
+}
+
+function phaseStatusInfo(phase: RunPhase): {
+  readonly label: string;
+  readonly glyph: string;
+  readonly dotClass: string;
+} {
+  switch (phase) {
+    case "idle":
+      return { label: "IDLE", glyph: "●", dotClass: "phase-glyph phase-glyph--idle" };
+    case "streaming":
+      return { label: "RUNNING", glyph: "●", dotClass: "phase-glyph phase-glyph--running" };
+    case "awaiting_approval":
+      return { label: "APPROVAL", glyph: "▲", dotClass: "phase-glyph phase-glyph--approval" };
+    default: {
+      const _exhaustive: never = phase;
       return _exhaustive;
     }
   }
 }
 
 export function Topbar({
-  workspace,
-  provider,
-  checkpoint,
-  guardrails,
-  autoApprove,
-  isBusy,
-  isDesktop,
-  undoPopoverOpen,
-  onUndoPopoverOpenChange,
-  onOpenSidebar,
-  onExecuteUndo,
-  onToggleAutoApprove,
-  onSwitchWorkspace,
+  version, workspace, phase, pipeline, metrics, guardrails,
+  autoApprove, isBusy, isDesktop, onOpenSidebar, onToggleAutoApprove, onSwitchWorkspace,
 }: TopbarProps): ReactElement {
   const [guardrailsOpen, setGuardrailsOpen] = useState(false);
-  const [executingUndo, setExecutingUndo] = useState(false);
   const [togglingAutoApprove, setTogglingAutoApprove] = useState(false);
   const [pickingWorkspace, setPickingWorkspace] = useState(false);
-
-  const undoAnchorRef = useRef<HTMLDivElement | null>(null);
   const guardrailsAnchorRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     function handleDocumentClick(event: MouseEvent): void {
       if (!(event.target instanceof Node)) return;
-      if (undoPopoverOpen && !undoAnchorRef.current?.contains(event.target)) {
-        onUndoPopoverOpenChange(false);
-      }
       if (guardrailsOpen && !guardrailsAnchorRef.current?.contains(event.target)) {
         setGuardrailsOpen(false);
       }
     }
     function handleKeyDown(event: KeyboardEvent): void {
-      if (event.key === "Escape") {
-        onUndoPopoverOpenChange(false);
-        setGuardrailsOpen(false);
-      }
+      if (event.key === "Escape") setGuardrailsOpen(false);
     }
     document.addEventListener("click", handleDocumentClick);
     document.addEventListener("keydown", handleKeyDown);
@@ -83,34 +90,23 @@ export function Topbar({
       document.removeEventListener("click", handleDocumentClick);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [guardrailsOpen, onUndoPopoverOpenChange, undoPopoverOpen]);
+  }, [guardrailsOpen]);
 
-  const workspaceLabel = workspace || "—";
-  const providerModelLabel = [provider.name, provider.model].filter(Boolean).join(" · ") || "—";
-  const undoSuffix = checkpoint.availableUndos > 0 ? ` (${checkpoint.availableUndos})` : "";
-  const checkpointText = `Git: ${checkpoint.status}${undoSuffix}`;
+  const versionLabel = version.startsWith("v") ? version : `v${version}`;
+  const workspaceLabel = workspace || "Carregando workspace…";
+  const costText = metrics.maxCost > 0
+    ? `${formatCostUsd(metrics.cost)} / ${formatCostLimitUsd(metrics.maxCost)}`
+    : formatCostUsd(metrics.cost);
+  const turnsText = metrics.maxTurns > 0 ? `${metrics.nTurns}/${metrics.maxTurns}` : `${metrics.nTurns}`;
   const guardrailsLabel = `${guardrails.active}/${guardrails.total} ativos`;
   const allGuardrailsActive = guardrails.active === guardrails.total;
-
-  async function handleConfirmUndo(): Promise<void> {
-    if (executingUndo) return;
-    setExecutingUndo(true);
-    try {
-      await onExecuteUndo();
-      onUndoPopoverOpenChange(false);
-    } finally {
-      setExecutingUndo(false);
-    }
-  }
+  const activeStageIndex = PIPELINE_STAGES.indexOf(pipeline.activeStage);
+  const phaseInfo = phaseStatusInfo(phase);
 
   async function handleToggleAutoApprove(): Promise<void> {
     if (togglingAutoApprove) return;
     setTogglingAutoApprove(true);
-    try {
-      await onToggleAutoApprove();
-    } finally {
-      setTogglingAutoApprove(false);
-    }
+    try { await onToggleAutoApprove(); } finally { setTogglingAutoApprove(false); }
   }
 
   async function handlePickWorkspace(): Promise<void> {
@@ -126,80 +122,63 @@ export function Topbar({
   }
 
   return (
-    <header className="topbar" aria-label="Barra de contexto e estado">
+    <header className="topbar" aria-label="Cabeçalho global do workbench">
       <div className="topbar-left">
         <button id="sidebar-toggle-btn" className="icon-btn sidebar-toggle-btn" type="button" aria-label="Abrir barra lateral" data-testid="sidebar-toggle" onClick={onOpenSidebar}>
           ☰
         </button>
 
-        <div className={`workspace-pill${isDesktop ? " workspace-pill--desktop" : ""}`} id="workspace-pill" title={workspaceLabel}>
-          <span className="pill-dot" aria-hidden="true">◈</span>
-          <span id="workspace-path" className="workspace-path mono">{workspaceLabel}</span>
-          {isDesktop ? (
-            <button type="button" className="workspace-pick-btn" data-testid="workspace-pick-btn" disabled={isBusy || pickingWorkspace} title="Selecionar pasta do workspace" onClick={() => { void handlePickWorkspace(); }}>
-              Trocar
-            </button>
-          ) : null}
-        </div>
+        <RigMascot variant="header" />
 
-        <div id="provider-model-pill" className="status-pill status-pill--brand mono" title="Provedor e modelo ativos">
-          {providerModelLabel}
+        <div className="topbar-brand-copy">
+          <div className="topbar-brand-row">
+            <span className="topbar-brand-title">my-harness</span>
+            <span id="version-badge" className="topbar-brand-sub mono">{versionLabel} · AGENT HARNESS</span>
+            {isDesktop ? <span className="desktop-badge" data-testid="desktop-badge">Desktop</span> : null}
+          </div>
+          <div className="topbar-workspace-row" id="workspace-pill" title={workspaceLabel}>
+            <span id="workspace-path" className="topbar-workspace-path mono">{workspaceLabel}</span>
+            {isDesktop ? (
+              <button type="button" className="workspace-pick-btn" data-testid="workspace-pick-btn" disabled={isBusy || pickingWorkspace} title="Selecionar pasta do workspace" onClick={() => { void handlePickWorkspace(); }}>
+                Trocar
+              </button>
+            ) : null}
+          </div>
         </div>
       </div>
 
-      <div className="topbar-right">
-        <div className="popover-anchor" ref={undoAnchorRef}>
-          <div className="checkpoint-group">
-            <span id="checkpoint-pill" className="status-pill" data-testid="checkpoint-pill" title="Status do Git Checkpoint">
-              <span className={checkpointDotClass(checkpoint.status)} aria-hidden="true" />
-              <span id="checkpoint-text">{checkpointText}</span>
-            </span>
-            <button
-              id="undo-btn"
-              className="btn btn-ghost btn-sm"
-              type="button"
-              disabled={checkpoint.availableUndos <= 0 || isBusy}
-              data-testid="undo-btn"
-              title="Reverter última alteração do agente (/undo)"
-              onClick={(event) => {
-                event.stopPropagation();
-                setGuardrailsOpen(false);
-                onUndoPopoverOpenChange(!undoPopoverOpen);
-              }}
-            >
-              ↶ Rollback
-            </button>
-          </div>
+      <nav className="pipeline-stepper" aria-label="Pipeline de execução">
+        {PIPELINE_STAGES.map((stage, index) => {
+          const isActive = stage === pipeline.activeStage;
+          const isDone = !isActive && (index < activeStageIndex || pipeline.activeStage === "completed");
+          const nodeClass = `pipeline-node${isActive ? " is-active" : isDone ? " is-done" : ""}`;
+          return (
+            <Fragment key={stage}>
+              {index > 0 ? (
+                <span className={`pipeline-arrow${index <= activeStageIndex ? " is-lit" : ""}`} aria-hidden="true">→</span>
+              ) : null}
+              <span className={nodeClass} aria-current={isActive ? "step" : undefined}>
+                {formatStageLabel(stage, pipeline.activeToolName)}
+              </span>
+            </Fragment>
+          );
+        })}
+      </nav>
 
-          <div id="undo-popover" className="popover popover--warning" role="dialog" aria-label="Confirmar rollback" hidden={!undoPopoverOpen}>
-            <div className="popover-title">▲ Confirmar rollback (/undo)</div>
-            <p className="popover-body">
-              Reverter o workspace para o último Git checkpoint salvo? Arquivos modificados pelo agente serão restaurados.
-            </p>
-            <div className="popover-actions">
-              <button id="undo-cancel-btn" className="btn btn-ghost btn-sm" type="button" data-testid="undo-cancel-btn" onClick={() => onUndoPopoverOpenChange(false)}>
-                Cancelar
-              </button>
-              <button id="undo-confirm-btn" className="btn btn-warning btn-sm" type="button" disabled={executingUndo} data-testid="undo-confirm-btn" onClick={() => { void handleConfirmUndo(); }}>
-                Confirmar rollback
-              </button>
-            </div>
-          </div>
-        </div>
+      <div className="topbar-right">
+        <span className="telemetry-pill mono" title="Custo acumulado na sessão">
+          <span className="telemetry-pill-key">Cost:</span> {costText}
+        </span>
+
+        <span className="telemetry-pill mono" title="Turnos utilizados na sessão">
+          <span className="telemetry-pill-key">Turns:</span> {turnsText}
+        </span>
 
         <div className="popover-anchor" ref={guardrailsAnchorRef}>
           <button
-            id="guardrails-pill"
-            className="status-pill status-pill--interactive"
-            type="button"
-            aria-expanded={guardrailsOpen}
-            data-testid="guardrails-pill"
-            title="Ver detalhes dos guardrails"
-            onClick={(event) => {
-              event.stopPropagation();
-              onUndoPopoverOpenChange(false);
-              setGuardrailsOpen((prev) => !prev);
-            }}
+            id="guardrails-pill" className="telemetry-pill telemetry-pill--interactive" type="button"
+            aria-expanded={guardrailsOpen} data-testid="guardrails-pill" title="Ver detalhes dos guardrails"
+            onClick={(event) => { event.stopPropagation(); setGuardrailsOpen((prev) => !prev); }}
           >
             <span className={`status-dot ${allGuardrailsActive ? "status-dot--ok" : "status-dot--warn"}`} aria-hidden="true" />
             <span id="guardrails-text">{guardrailsLabel}</span>
@@ -213,9 +192,7 @@ export function Topbar({
                 return (
                   <li key={key} className="guardrail-item">
                     <span className="guardrail-name">{key}</span>
-                    <span className={`guardrail-state ${isOn ? "is-on" : "is-off"}`}>
-                      {isOn ? "✓ ativo" : "✕ inativo"}
-                    </span>
+                    <span className={`guardrail-state ${isOn ? "is-on" : "is-off"}`}>{isOn ? "✓ ativo" : "✕ inativo"}</span>
                   </li>
                 );
               })}
@@ -223,9 +200,15 @@ export function Topbar({
           </div>
         </div>
 
-        <button id="auto-approve-toggle" className={`toggle-pill${autoApprove ? " is-active" : ""}`} type="button" aria-pressed={autoApprove} disabled={togglingAutoApprove} data-testid="auto-approve-toggle" title="Alternar aprovação automática de ferramentas na sessão" onClick={() => { void handleToggleAutoApprove(); }}>
-          <span className="toggle-indicator" aria-hidden="true" />
-          <span>auto-approve</span>
+        <button
+          id="auto-approve-toggle" className={`status-toggle-pill${autoApprove ? " is-active" : ""}`}
+          type="button" aria-pressed={autoApprove} disabled={togglingAutoApprove}
+          data-testid="auto-approve-toggle" title="Alternar modo Auto-Approve / Interactive na sessão"
+          onClick={() => { void handleToggleAutoApprove(); }}
+        >
+          <span className={phaseInfo.dotClass} aria-hidden="true">{phaseInfo.glyph}</span>
+          <span className="status-toggle-phase mono">{phaseInfo.label}</span>
+          <span className="status-toggle-mode">({autoApprove ? "Auto-Approve" : "Interactive"})</span>
         </button>
       </div>
     </header>

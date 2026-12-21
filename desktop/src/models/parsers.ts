@@ -19,6 +19,8 @@ import {
   type ToolCallRecord,
   type UndoResult,
   type WebTheme,
+  type WorkspaceTreeNode,
+  type WorkspaceTreeSnapshot,
 } from "./harnessTypes";
 
 const FAILED_OUTPUT_PREFIXES: readonly string[] = ["erro", "error", "[erro", "blocked", "ação recusada"];
@@ -51,6 +53,10 @@ function isToolStatus(value: unknown): value is ToolCallRecord["status"] {
   return value === "running" || value === "done" || value === "failed";
 }
 
+function isWorkspaceNodeKind(value: unknown): value is WorkspaceTreeNode["kind"] {
+  return value === "dir" || value === "file";
+}
+
 function expectRecord(value: unknown, label: string): Record<string, unknown> {
   if (!isRecord(value)) {
     throw new Error(`Invalid ${label}: expected object.`);
@@ -75,6 +81,10 @@ function readNullableString(value: unknown): string | null {
 
 function readNumber(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function readNullableNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function readCountField(value: unknown): number {
@@ -124,6 +134,7 @@ function parseCheckpointSummary(raw: unknown): CheckpointSummary {
   return {
     status: obj.status,
     availableUndos: readNumber(obj.available_undos, 0),
+    gitBranch: readNullableString(obj.git_branch),
   };
 }
 
@@ -199,6 +210,7 @@ function parseToolCallRecord(raw: unknown, index: number): ToolCallRecord {
     agentName: readNonEmptyString(obj.agent_name, DEFAULT_AGENT_NAME),
     status,
     toolOutput,
+    durationMs: readNullableNumber(obj.duration_ms),
   };
 }
 
@@ -306,6 +318,7 @@ export function parseHarnessState(raw: unknown): HarnessState {
     guardrails: parseGuardrailsSummary(payload.guardrails),
     permissions: parsePermissionsSummary(payload.permissions),
     metrics: parseSessionMetrics(payload.metrics),
+    tools: readStringArray(payload.tools, "tools"),
     session: parseActiveSession(payload.session),
     pendingApproval,
     sessions: payload.sessions.map((item, idx) => parseSavedSessionMeta(item, idx)),
@@ -371,6 +384,7 @@ export function parseSseEvent(eventName: string, rawPayload: unknown): SseEvent 
         toolName: readNonEmptyString(rawPayload.tool_name, "tool"),
         toolOutput,
         failed,
+        durationMs: readNullableNumber(rawPayload.duration_ms),
         agentName: readNonEmptyString(rawPayload.agent_name, DEFAULT_AGENT_NAME),
       };
     }
@@ -429,5 +443,36 @@ export function parseThemeUpdateResult(raw: unknown): ThemeUpdateResult {
     ok: obj.ok,
     theme: obj.theme,
     persisted: obj.persisted,
+  };
+}
+
+function parseWorkspaceTreeNode(raw: unknown, label: string): WorkspaceTreeNode {
+  const obj = expectRecord(raw, label);
+  const name = readString(obj.name);
+  const path = readString(obj.path);
+  if (!name || !path) {
+    throw new Error(`Invalid ${label}: missing name or path.`);
+  }
+  if (!isWorkspaceNodeKind(obj.kind)) {
+    throw new Error(`Invalid ${label}.kind: expected "dir" or "file".`);
+  }
+  if (obj.children !== undefined && !Array.isArray(obj.children)) {
+    throw new Error(`Invalid ${label}.children: expected array.`);
+  }
+  const children = Array.isArray(obj.children)
+    ? obj.children.map((child, idx) => parseWorkspaceTreeNode(child, `${label}.children[${idx}]`))
+    : [];
+  return { name, path, kind: obj.kind, children };
+}
+
+export function parseWorkspaceTree(raw: unknown): WorkspaceTreeSnapshot {
+  const obj = expectRecord(raw, "workspace tree");
+  if (!Array.isArray(obj.entries)) {
+    throw new Error("Invalid workspace tree entries: expected array.");
+  }
+  return {
+    rootName: readString(obj.root_name),
+    workspace: readString(obj.workspace),
+    entries: obj.entries.map((item, idx) => parseWorkspaceTreeNode(item, `entries[${idx}]`)),
   };
 }

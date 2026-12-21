@@ -1,24 +1,27 @@
+import { useState } from "react";
 import type { ReactElement } from "react";
 import { DEFAULT_AGENT_NAME, type ToolCallRecord } from "../models/harnessTypes";
-import { classifyDiffLines, summarizeToolArgs } from "../services/diffFormatter";
+import { classifyDiffLines, formatDurationMs, summarizeToolArgs } from "../services/diffFormatter";
 
 export interface ToolCallCardProps {
   readonly tool: ToolCallRecord;
 }
 
-function statusGlyphInfo(status: ToolCallRecord["status"]): {
-  readonly glyph: string;
+function formatStatusBadge(tool: ToolCallRecord): {
+  readonly text: string;
   readonly className: string;
 } {
-  switch (status) {
+  const formattedDuration = formatDurationMs(tool.durationMs);
+  const durationSuffix = formattedDuration !== null ? ` (${formattedDuration})` : "";
+  switch (tool.status) {
     case "running":
-      return { glyph: "▸", className: "tool-glyph is-running" };
+      return { text: "▸ EXECUTANDO", className: "tool-status-pill is-running" };
     case "done":
-      return { glyph: "✓", className: "tool-glyph is-done" };
+      return { text: `✓ SUCESSO${durationSuffix}`, className: "tool-status-pill is-done" };
     case "failed":
-      return { glyph: "✕", className: "tool-glyph is-failed" };
+      return { text: `✕ ERRO${durationSuffix}`, className: "tool-status-pill is-failed" };
     default: {
-      const _exhaustive: never = status;
+      const _exhaustive: never = tool.status;
       return _exhaustive;
     }
   }
@@ -51,27 +54,19 @@ function renderPreviewBody(tool: ToolCallRecord): ReactElement {
     case "diff": {
       const diffLines = classifyDiffLines(resolveDiffSource(tool));
       return (
-        <div>
-          <div className="tool-section-label">Diff</div>
-          <div className="diff-view">
-            {diffLines.map((line, idx) => (
-              <div key={idx} className={`diff-line diff-${line.kind}`}>
-                {line.text || " "}
-              </div>
-            ))}
-          </div>
+        <div className="diff-view">
+          {diffLines.map((line, idx) => (
+            <div key={idx} className={`diff-line diff-${line.kind}`}>
+              {line.text || " "}
+            </div>
+          ))}
         </div>
       );
     }
 
     case "command": {
       const cmd = tool.previewText || (typeof tool.toolArgs.cmd === "string" ? tool.toolArgs.cmd : "");
-      return (
-        <div>
-          <div className="tool-section-label">Comando</div>
-          <pre className="tool-code-pre">{`$ ${cmd}`}</pre>
-        </div>
-      );
+      return <pre className="tool-code-pre">{`$ ${cmd}`}</pre>;
     }
 
     case "json": {
@@ -79,12 +74,7 @@ function renderPreviewBody(tool: ToolCallRecord): ReactElement {
         tool.previewText.trim().length > 0
           ? tool.previewText
           : JSON.stringify(tool.toolArgs, null, 2);
-      return (
-        <div>
-          <div className="tool-section-label">Argumentos</div>
-          <pre className="tool-code-pre">{display}</pre>
-        </div>
-      );
+      return <pre className="tool-code-pre">{display}</pre>;
     }
 
     default: {
@@ -95,24 +85,48 @@ function renderPreviewBody(tool: ToolCallRecord): ReactElement {
 }
 
 export function ToolCallCard({ tool }: ToolCallCardProps): ReactElement {
-  const { glyph, className: glyphClass } = statusGlyphInfo(tool.status);
+  const [isOpen, setIsOpen] = useState<boolean>(
+    () => tool.status === "running" || tool.previewKind === "diff",
+  );
+
+  const badge = formatStatusBadge(tool);
   const showSubagent = Boolean(tool.agentName && tool.agentName !== DEFAULT_AGENT_NAME);
   const summaryText = summarizeToolArgs(tool.toolName, tool.toolArgs);
 
   const outputText = tool.toolOutput;
   const outputLines = outputText ? outputText.split(/\r?\n/).length : 0;
+  const outputGlyph = tool.status === "failed" ? "✕" : "✓";
   const outputLabel = outputText
-    ? `Saída (${outputLines} ${outputLines === 1 ? "linha" : "linhas"})`
-    : "Saída (vazia)";
+    ? `${outputGlyph} Saída (${outputLines} ${outputLines === 1 ? "linha" : "linhas"})`
+    : `${outputGlyph} Saída (vazia)`;
 
   return (
-    <details className="tool-card">
-      <summary className="tool-summary">
-        <span className={glyphClass}>{glyph}</span>
-        <span className="tool-name">{tool.toolName || "tool"}</span>
-        {showSubagent ? <span className="subagent-badge">{tool.agentName}</span> : null}
-        <span className="tool-arg-preview" title={summaryText}>{summaryText}</span>
-        <span className="tool-chevron" aria-hidden="true">▸</span>
+    <details
+      className={`tool-card tool-card--${tool.status}`}
+      open={isOpen}
+      onToggle={(event) => setIsOpen(event.currentTarget.open)}
+    >
+      <summary className="tool-summary" aria-expanded={isOpen}>
+        <span className="tool-summary-left">
+          <span className="tool-lead-icon" aria-hidden="true">
+            {tool.status === "running" ? "⚡" : "⚙"}
+          </span>
+          <span className="tool-kicker">EXECUÇÃO DE FERRAMENTA:</span>
+          <span className="tool-name">{tool.toolName || "tool"}</span>
+          {showSubagent ? <span className="subagent-badge">{tool.agentName}</span> : null}
+          {summaryText ? (
+            <span className="tool-arg-preview" title={summaryText}>
+              {summaryText}
+            </span>
+          ) : null}
+        </span>
+
+        <span className="tool-summary-right">
+          <span className={badge.className}>{badge.text}</span>
+          <span className="tool-chevron" aria-hidden="true">
+            ▸
+          </span>
+        </span>
       </summary>
 
       <div className="tool-body">

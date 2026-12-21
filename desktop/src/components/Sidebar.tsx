@@ -2,13 +2,13 @@ import { useEffect, useState } from "react";
 import type { FormEvent, ReactElement } from "react";
 import {
   WEB_THEMES,
+  type CheckpointSummary,
   type ProviderSummary,
   type SavedSessionMeta,
   type SessionMetrics,
   type WebTheme,
 } from "../models/harnessTypes";
-import { formatCostLimitUsd, formatCostUsd } from "../services/diffFormatter";
-import { RigMascot } from "./RigMascot";
+import { formatCostUsd } from "../services/diffFormatter";
 
 export interface ProviderFeedback {
   readonly message: string;
@@ -16,13 +16,12 @@ export interface ProviderFeedback {
 }
 
 export interface SidebarProps {
-  readonly version: string;
-  readonly isDesktop: boolean;
   readonly isOpen: boolean;
   readonly isStreaming: boolean;
   readonly activeSessionId: string;
   readonly sessions: readonly SavedSessionMeta[];
   readonly metrics: SessionMetrics;
+  readonly checkpoint: CheckpointSummary;
   readonly provider: ProviderSummary;
   readonly providerFeedback: ProviderFeedback | null;
   readonly theme: WebTheme;
@@ -33,33 +32,17 @@ export interface SidebarProps {
   readonly onUpdateTheme: (theme: WebTheme) => Promise<void>;
 }
 
-function progressClass(percent: number): string {
-  if (percent >= 95) return "progress-fill is-danger";
-  if (percent >= 80) return "progress-fill is-warn";
-  return "progress-fill";
-}
-
 export function Sidebar({
-  version,
-  isDesktop,
-  isOpen,
-  isStreaming,
-  activeSessionId,
-  sessions,
-  metrics,
-  provider,
-  providerFeedback,
-  theme,
-  onCloseMobile,
-  onCreateNewSession,
-  onSelectSession,
-  onApplyProvider,
-  onUpdateTheme,
+  isOpen, isStreaming, activeSessionId, sessions, metrics, checkpoint,
+  provider, providerFeedback, theme, onCloseMobile, onCreateNewSession,
+  onSelectSession, onApplyProvider, onUpdateTheme,
 }: SidebarProps): ReactElement {
   const availableProviders =
     provider.availableProviders.length > 0 ? provider.availableProviders : [provider.name || "gemini"];
 
-  const [selectedProvider, setSelectedProvider] = useState(provider.name || availableProviders[0] || "gemini");
+  const [selectedProvider, setSelectedProvider] = useState(
+    provider.name || availableProviders[0] || "gemini",
+  );
   const [modelInput, setModelInput] = useState(provider.model);
   const [applyingProvider, setApplyingProvider] = useState(false);
 
@@ -71,48 +54,30 @@ export function Sidebar({
     setModelInput(provider.model);
   }, [provider.model]);
 
-  const versionLabel = version.startsWith("v") ? version : `v${version}`;
-  const interactionsLabel = `${metrics.interactions} ${metrics.interactions === 1 ? "interação" : "interações"}`;
   const turnsLabel = metrics.maxTurns > 0 ? `${metrics.nTurns} / ${metrics.maxTurns}` : `${metrics.nTurns}`;
-  const turnPct = metrics.maxTurns > 0 ? Math.min(100, Math.round((metrics.nTurns / metrics.maxTurns) * 100)) : 0;
-  const costLabel =
-    metrics.maxCost > 0
-      ? `${formatCostUsd(metrics.cost)} / ${formatCostLimitUsd(metrics.maxCost)}`
-      : formatCostUsd(metrics.cost);
-  const costPct = metrics.maxCost > 0 ? Math.min(100, Math.round((metrics.cost / metrics.maxCost) * 100)) : 0;
+  const gitBase = checkpoint.gitBranch || checkpoint.status;
+  const gitLabel = checkpoint.availableUndos > 0 ? `${gitBase} (${checkpoint.availableUndos} undo)` : gitBase;
+  const providerModelLabel = [provider.name, provider.model].filter(Boolean).join(" · ") || "—";
 
   async function handleProviderSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (applyingProvider || isStreaming) return;
     setApplyingProvider(true);
-    try {
-      await onApplyProvider(selectedProvider, modelInput);
-    } finally {
-      setApplyingProvider(false);
-    }
+    try { await onApplyProvider(selectedProvider, modelInput); } finally { setApplyingProvider(false); }
   }
 
   return (
     <aside id="sidebar" className={`sidebar${isOpen ? " is-open" : ""}`} aria-label="Sessões e controles">
-      <div className="sidebar-header">
-        <div className="brand-lockup">
-          <RigMascot variant="compact" />
-          <div className="brand-text">
-            <span className="brand-title">
-              <span className="brand-glyph" aria-hidden="true">◈</span> myhns
-            </span>
-            <span id="version-badge" className="version-badge">{versionLabel}</span>
-            {isDesktop ? <span className="desktop-badge" data-testid="desktop-badge">Desktop</span> : null}
-          </div>
-        </div>
+      <div className="sidebar-mobile-header">
+        <span className="section-title">Navegação</span>
         <button id="sidebar-close-btn" className="icon-btn sidebar-close-btn" type="button" aria-label="Fechar barra lateral" onClick={onCloseMobile}>
           ✕
         </button>
       </div>
 
       <div className="sidebar-action">
-        <button id="new-session-btn" className="btn btn-primary btn-full" type="button" disabled={isStreaming} data-testid="new-session-btn" onClick={() => { void onCreateNewSession(); }}>
-          <span aria-hidden="true">+</span> Nova sessão
+        <button id="new-session-btn" className="btn btn-primary btn-full sidebar-cta" type="button" disabled={isStreaming} data-testid="new-session-btn" onClick={() => { void onCreateNewSession(); }}>
+          <span aria-hidden="true">+</span> Nova Sessão
         </button>
       </div>
 
@@ -130,12 +95,9 @@ export function Sidebar({
               const metaText = `${session.interactions} msg · ${session.nTurns}t · ${formatCostUsd(session.cost)}`;
               return (
                 <button
-                  key={session.sessionId}
-                  type="button"
-                  role="listitem"
+                  key={session.sessionId} type="button" role="listitem"
                   className={`session-item${isActive ? " is-active" : ""}`}
-                  data-session-id={session.sessionId}
-                  disabled={isStreaming}
+                  data-session-id={session.sessionId} disabled={isStreaming}
                   onClick={() => { void onSelectSession(session.sessionId); }}
                 >
                   <div className="session-item-top">
@@ -147,33 +109,6 @@ export function Sidebar({
               );
             })
           )}
-        </div>
-      </section>
-
-      <section className="sidebar-section" aria-label="Métricas da sessão">
-        <div className="card metrics-card" data-testid="metrics-card">
-          <div className="card-header">
-            <h2 className="section-title">Métricas</h2>
-            <span id="metric-interactions" className="metric-chip" title="Interações na sessão">{interactionsLabel}</span>
-          </div>
-          <div className="metric-row">
-            <div className="metric-labels">
-              <span className="metric-label">Turnos</span>
-              <span id="metric-turns-text" className="metric-value">{turnsLabel}</span>
-            </div>
-            <div className="progress-track" role="progressbar" aria-label="Progresso de turnos" aria-valuenow={turnPct} aria-valuemin={0} aria-valuemax={100}>
-              <div id="metric-turns-bar" className={progressClass(turnPct)} style={{ width: `${turnPct}%` }} />
-            </div>
-          </div>
-          <div className="metric-row">
-            <div className="metric-labels">
-              <span className="metric-label">Custo est.</span>
-              <span id="metric-cost-text" className="metric-value">{costLabel}</span>
-            </div>
-            <div className="progress-track" role="progressbar" aria-label="Progresso de custo" aria-valuenow={costPct} aria-valuemin={0} aria-valuemax={100}>
-              <div id="metric-cost-bar" className={progressClass(costPct)} style={{ width: `${costPct}%` }} />
-            </div>
-          </div>
         </div>
       </section>
 
@@ -191,7 +126,7 @@ export function Sidebar({
             <label className="field-label" htmlFor="model-input">Modelo</label>
             <input id="model-input" className="field-control mono" type="text" placeholder="ex: gemini-2.5-flash" data-testid="model-input" aria-label="Nome do modelo" value={modelInput} onChange={(event) => setModelInput(event.target.value)} />
 
-            <button id="provider-apply-btn" className="btn btn-secondary btn-full" type="submit" disabled={applyingProvider || isStreaming} data-testid="provider-apply-btn">
+            <button id="provider-apply-btn" className="btn btn-secondary btn-full btn-sm" type="submit" disabled={applyingProvider || isStreaming} data-testid="provider-apply-btn">
               Aplicar
             </button>
 
@@ -204,25 +139,39 @@ export function Sidebar({
         </div>
       </section>
 
-      <section className="sidebar-section sidebar-footer" aria-label="Seletor de tema">
+      <section className="sidebar-section" aria-label="Seletor de tema">
         <h2 className="section-title">Tema</h2>
         <div className="theme-segmented" role="group" aria-label="Escolher tema visual">
           {WEB_THEMES.map((themeOption) => {
             const active = theme === themeOption;
             return (
               <button
-                key={themeOption}
-                type="button"
-                className={`theme-btn${active ? " is-active" : ""}`}
-                data-theme-value={themeOption}
-                data-testid={`theme-btn-${themeOption}`}
-                aria-pressed={active}
-                onClick={() => { void onUpdateTheme(themeOption); }}
+                key={themeOption} type="button" className={`theme-btn${active ? " is-active" : ""}`}
+                data-theme-value={themeOption} data-testid={`theme-btn-${themeOption}`}
+                aria-pressed={active} onClick={() => { void onUpdateTheme(themeOption); }}
               >
                 {themeOption}
               </button>
             );
           })}
+        </div>
+      </section>
+
+      <section className="sidebar-telemetry-footer" aria-label="Telemetria do harness">
+        <div className="telemetry-footer-card" data-testid="metrics-card">
+          <h2 className="section-title">Telemetria do Harness</h2>
+          <div className="telemetry-kv-row">
+            <span className="telemetry-kv-key">Turnos: <strong className="mono">{turnsLabel}</strong></span>
+            <span className="telemetry-kv-val mono">Custo: {formatCostUsd(metrics.cost)}</span>
+          </div>
+          <div className="telemetry-kv-row">
+            <span className="telemetry-kv-key">Git</span>
+            <span className="telemetry-kv-val mono" title={gitLabel}>{gitLabel}</span>
+          </div>
+          <div className="telemetry-kv-row">
+            <span className="telemetry-kv-key">Model</span>
+            <span className="telemetry-kv-val mono" title={providerModelLabel}>{providerModelLabel}</span>
+          </div>
         </div>
       </section>
     </aside>

@@ -2,8 +2,27 @@ import { useEffect, useRef } from "react";
 import type { FormEvent, KeyboardEvent, ReactElement } from "react";
 import { WEB_THEMES, type ToastKind, type WebTheme } from "../models/harnessTypes";
 
-const MAX_TEXTAREA_HEIGHT_PX = 180;
+const MAX_TEXTAREA_HEIGHT_PX = 160;
 const THEME_COMMAND_RE = /^\/theme\s+([a-z0-9_-]+)$/i;
+
+interface QuickPromptAction {
+  readonly label: string;
+  readonly icon: string;
+  readonly prompt: string;
+}
+
+const QUICK_ACTIONS: readonly QuickPromptAction[] = [
+  {
+    label: "Rodar testes",
+    icon: "⚡",
+    prompt: "Execute a suíte de testes do projeto e me informe se há falhas.",
+  },
+  {
+    label: "Git status",
+    icon: ">_",
+    prompt: "Verifique o git status e explique as alterações pendentes no workspace.",
+  },
+];
 
 function isWebTheme(value: string): value is WebTheme {
   return WEB_THEMES.some((theme) => theme === value);
@@ -16,6 +35,7 @@ export interface ComposerProps {
   readonly hasPendingApproval: boolean;
   readonly focusSignal: number;
   readonly onSendMessage: (message: string) => Promise<void>;
+  readonly onStopStreaming: () => void | Promise<void>;
   readonly onRequestUndo: () => void;
   readonly onUpdateTheme: (theme: WebTheme) => Promise<void>;
   readonly onNotify: (title: string, detail: string, kind: ToastKind) => void;
@@ -28,6 +48,7 @@ export function Composer({
   hasPendingApproval,
   focusSignal,
   onSendMessage,
+  onStopStreaming,
   onRequestUndo,
   onUpdateTheme,
   onNotify,
@@ -37,9 +58,7 @@ export function Composer({
 
   useEffect(() => {
     const el = textareaRef.current;
-    if (!el) {
-      return;
-    }
+    if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT_PX)}px`;
   }, [value]);
@@ -52,9 +71,7 @@ export function Composer({
 
   function submitCurrentValue(): void {
     const trimmed = value.trim();
-    if (!trimmed || inputBlocked) {
-      return;
-    }
+    if (!trimmed || inputBlocked) return;
 
     if (trimmed === "/undo") {
       onChange("");
@@ -90,6 +107,11 @@ export function Composer({
     }
   }
 
+  function fillQuickPrompt(prompt: string): void {
+    onChange(prompt);
+    textareaRef.current?.focus();
+  }
+
   const statusHint = hasPendingApproval
     ? "Aguardando aprovação humana…"
     : isStreaming
@@ -98,8 +120,7 @@ export function Composer({
 
   return (
     <footer className="composer-footer">
-      <form id="chat-form" className="composer-box" onSubmit={handleSubmit}>
-        <span className="composer-prompt mono" aria-hidden="true">❯</span>
+      <form id="chat-form" className="composer-card" onSubmit={handleSubmit}>
         <textarea
           ref={textareaRef}
           id="chat-input"
@@ -112,16 +133,59 @@ export function Composer({
           data-testid="chat-input"
           aria-label="Mensagem para o agente"
         />
-        <button
-          id="send-btn"
-          className="btn btn-primary composer-send"
-          type="submit"
-          disabled={inputBlocked}
-          data-testid="send-btn"
-        >
-          Enviar
-        </button>
+
+        <div className="composer-toolbar">
+          <div className="composer-chips">
+            <button
+              type="button"
+              className="composer-chip mono"
+              disabled={isStreaming}
+              title="Reverter última alteração (/undo)"
+              onClick={onRequestUndo}
+            >
+              ↶ /undo
+            </button>
+            {QUICK_ACTIONS.map((action) => (
+              <button
+                key={action.label}
+                type="button"
+                className="composer-chip"
+                disabled={inputBlocked}
+                onClick={() => fillQuickPrompt(action.prompt)}
+              >
+                <span aria-hidden="true">{action.icon}</span> {action.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="composer-actions">
+            {isStreaming ? (
+              <button
+                id="stop-btn"
+                className="btn btn-danger btn-sm composer-stop"
+                type="button"
+                data-testid="stop-btn"
+                onClick={() => {
+                  void onStopStreaming();
+                }}
+              >
+                ■ Interromper
+              </button>
+            ) : null}
+
+            <button
+              id="send-btn"
+              className="btn btn-primary btn-sm composer-send"
+              type="submit"
+              disabled={inputBlocked}
+              data-testid="send-btn"
+            >
+              ➤ Enviar
+            </button>
+          </div>
+        </div>
       </form>
+
       <div className="composer-hint">
         <span>
           <kbd>Enter</kbd> enviar · <kbd>Shift</kbd>+<kbd>Enter</kbd> nova linha

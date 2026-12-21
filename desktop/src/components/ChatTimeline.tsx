@@ -8,6 +8,7 @@ import {
   type ToastKind,
 } from "../models/harnessTypes";
 import { renderMarkdownHtml } from "../services/markdownRenderer";
+import { RigMascot } from "./RigMascot";
 import { ToolCallCard } from "./ToolCallCard";
 
 const NEAR_BOTTOM_THRESHOLD_PX = 120;
@@ -22,9 +23,23 @@ export interface ChatTimelineProps {
 
 function formatAssistantTitle(agentName: string): string {
   if (agentName && agentName !== DEFAULT_AGENT_NAME) {
-    return `myhns · ${agentName}`;
+    return `my-harness · ${agentName}`;
   }
-  return "myhns";
+  return "my-harness Agent";
+}
+
+function formatTimestamp(raw: string): string {
+  if (!raw) return "";
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    return raw;
+  }
+  return parsed.toLocaleString("pt-BR", {
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 function renderLiveSegment(segment: LiveTurnSegment): ReactElement {
@@ -109,9 +124,7 @@ export function ChatTimeline({
 
   function handleMessagesClick(event: MouseEvent<HTMLDivElement>): void {
     const target = event.target;
-    if (!(target instanceof Element)) {
-      return;
-    }
+    if (!(target instanceof Element)) return;
 
     const copyBtn = target.closest(".code-copy-btn");
     if (copyBtn instanceof HTMLButtonElement) {
@@ -124,10 +137,14 @@ export function ChatTimeline({
       }
       void copyTextToClipboard(decoded)
         .then(() => {
-          const prevLabel = copyBtn.textContent ?? "Copiar";
+          if (copyBtn.dataset.copied === "1") return;
+          copyBtn.dataset.copied = "1";
+          const prevLabel = copyBtn.dataset.defaultLabel ?? copyBtn.textContent ?? "Copiar";
+          copyBtn.dataset.defaultLabel = prevLabel;
           copyBtn.textContent = "Copiado ✓";
           window.setTimeout(() => {
             copyBtn.textContent = prevLabel;
+            delete copyBtn.dataset.copied;
           }, 1500);
         })
         .catch(() => {
@@ -165,16 +182,26 @@ export function ChatTimeline({
         {history.map((entry, index) =>
           entry.speaker === "user" ? (
             <article key={`user_${index}_${entry.timestamp}`} className="msg-user">
-              <div className="msg-user-label">❯ você</div>
-              <div>{entry.text}</div>
+              <div className="msg-user-header">
+                <span className="msg-user-avatar" aria-hidden="true">❯</span>
+                <span className="msg-user-label">Você</span>
+                {entry.timestamp ? (
+                  <span className="msg-timestamp mono">{formatTimestamp(entry.timestamp)}</span>
+                ) : null}
+              </div>
+              <div className="msg-user-body">{entry.text}</div>
             </article>
           ) : (
             <article key={`agent_${index}_${entry.timestamp}`} className="msg-assistant">
               <div className="msg-assistant-header">
                 <div className="msg-assistant-title">
-                  <span className="brand-glyph" aria-hidden="true">◈</span>
+                  <RigMascot variant="avatar" />
                   <span>{formatAssistantTitle(entry.agentName)}</span>
+                  <span className="agent-role-badge mono">SWE-Agent</span>
                 </div>
+                {entry.timestamp ? (
+                  <span className="msg-timestamp mono">{formatTimestamp(entry.timestamp)}</span>
+                ) : null}
               </div>
               <div className="msg-timeline">
                 {entry.toolCalls.map((tool, toolIndex) => (
@@ -194,15 +221,20 @@ export function ChatTimeline({
         {liveTurn ? (
           <>
             <article className="msg-user">
-              <div className="msg-user-label">❯ você</div>
-              <div>{liveTurn.userPrompt}</div>
+              <div className="msg-user-header">
+                <span className="msg-user-avatar" aria-hidden="true">❯</span>
+                <span className="msg-user-label">Você</span>
+              </div>
+              <div className="msg-user-body">{liveTurn.userPrompt}</div>
             </article>
             <article className="msg-assistant">
               <div className="msg-assistant-header">
                 <div className="msg-assistant-title">
-                  <span className="brand-glyph" aria-hidden="true">◈</span>
+                  <RigMascot variant="avatar" />
                   <span>{formatAssistantTitle(liveTurn.agentName)}</span>
+                  <span className="agent-role-badge mono">SWE-Agent</span>
                 </div>
+                <span className="msg-timestamp mono">ao vivo</span>
               </div>
               <div className="msg-timeline">
                 {liveTurn.segments.map(renderLiveSegment)}

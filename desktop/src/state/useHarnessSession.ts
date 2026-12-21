@@ -3,21 +3,29 @@ import {
   DEFAULT_AGENT_NAME,
   WEB_THEMES,
   type ApprovalAction,
+  type ExecutionPipelineState,
   type HarnessState,
   type LiveAssistantTurn,
-  type LiveTurnSegment,
   type SseEvent,
   type ToastKind,
   type ToastNotice,
-  type ToolCallRecord,
-  type UndoResult,
   type WebTheme,
+  type WorkspaceTreeSnapshot,
 } from "../models/harnessTypes";
-import { formatCostUsd } from "../services/diffFormatter";
 import { createHarnessApi, type HarnessApiClient } from "../services/harnessApi";
+import {
+  applyResolvedApprovalState,
+  applyStreamEventToTurn,
+  deriveExecutionPipeline,
+  formatUndoDetail,
+} from "./turnReducers";
+
+export { deriveExecutionPipeline } from "./turnReducers";
 
 export interface UseHarnessSessionReturn {
   readonly harnessState: HarnessState | null;
+  readonly workspaceTree: WorkspaceTreeSnapshot | null;
+  readonly pipeline: ExecutionPipelineState;
   readonly theme: WebTheme;
   readonly liveTurn: LiveAssistantTurn | null;
   readonly isStreaming: boolean;
@@ -25,6 +33,7 @@ export interface UseHarnessSessionReturn {
   readonly providerFeedback: { readonly message: string; readonly kind: "ok" | "error" } | null;
   readonly toasts: readonly ToastNotice[];
   readonly sendMessage: (rawMessage: string) => Promise<void>;
+  readonly stopStreaming: () => void;
   readonly submitApproval: (action: ApprovalAction, reason?: string) => Promise<void>;
   readonly createNewSession: () => Promise<void>;
   readonly selectSession: (sessionId: string) => Promise<void>;
@@ -32,6 +41,7 @@ export interface UseHarnessSessionReturn {
   readonly toggleAutoApprove: () => Promise<void>;
   readonly applyProvider: (provider: string, model: string) => Promise<void>;
   readonly switchWorkspace: (workspacePath: string) => Promise<void>;
+  readonly refreshWorkspaceTree: () => Promise<void>;
   readonly executeUndo: () => Promise<void>;
   readonly notify: (title: string, detail: string, kind?: ToastKind) => void;
 }
@@ -56,161 +66,15 @@ function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function resolveTurnAgentName(current: string, incoming: string): string {
-  return incoming && incoming !== DEFAULT_AGENT_NAME ? incoming : current;
-}
-
-function appendTokenSegment(segments: readonly LiveTurnSegment[], text: string, nextId: () => string): readonly LiveTurnSegment[] {
-  const last = segments[segments.length - 1];
-  return last && last.kind === "markdown"
-    ? [...segments.slice(0, -1), { ...last, text: last.text + text }]
-    : [...segments, { kind: "markdown", id: nextId(), text }];
-}
-
-function completeToolSegment(
-  segments: readonly LiveTurnSegment[],
-  event: Extract<SseEvent, { readonly kind: "tool_end" }>,
-  nextId: () => string,
-): readonly LiveTurnSegment[] {
-  const byId = event.toolCallId
-    ? segments.findIndex((s) => s.kind === "tool" && s.tool.toolCallId === event.toolCallId)
-    : -1;
-  const idx =
-    byId >= 0
-      ? byId
-      : segments.findIndex((s) => s.kind === "tool" && s.tool.status === "running" && s.tool.toolName === event.toolName);
-  const status: ToolCallRecord["status"] = event.failed ? "failed" : "done";
-
-  if (idx >= 0) {
-    const existing = segments[idx];
-    if (existing && existing.kind === "tool") {
-      const updatedTool: ToolCallRecord = { ...existing.tool, status, toolOutput: event.toolOutput };
-      return [...segments.slice(0, idx), { ...existing, tool: updatedTool }, ...segments.slice(idx + 1)];
-    }
-  }
-
-  const fallbackTool: ToolCallRecord = {
-    toolCallId: event.toolCallId || nextId(),
-    toolName: event.toolName,
-    toolArgs: {},
-    previewKind: "json",
-    previewText: "",
-    agentName: event.agentName,
-    status,
-    toolOutput: event.toolOutput,
-  };
-  return [...segments, { kind: "tool", id: nextId(), tool: fallbackTool }];
-}
-
-function formatDoneFooter(state: HarnessState): string {
-  const parts = [`${state.metrics.nTurns} turnos`, formatCostUsd(state.metrics.cost)];
-  if (state.checkpoint.availableUndos > 0) parts.push("checkpoint pronto (/undo)");
-  return parts.join(" · ");
-}
-
-function formatUndoDetail(result: UndoResult): string {
-  const details = [
-    result.message,
-    result.restoredFiles > 0 ? `Restaurados: ${result.restoredFiles}` : "",
-    result.removedFiles > 0 ? `Removidos: ${result.removedFiles}` : "",
-  ].filter(Boolean);
-  return details.join(" · ") || (result.ok ? "Workspace restaurado." : "Nenhuma alteração revertida.");
-}
-
-function applyResolvedApprovalState(
-  prev: HarnessState | null,
-  action: ApprovalAction,
-  approvalId?: string,
-): HarnessState | null {
-  if (!prev) return prev;
-  const clearPending = !approvalId || prev.pendingApproval?.approvalId === approvalId;
-  return {
-    ...prev,
-    phase: "streaming",
-    pendingApproval: clearPending ? null : prev.pendingApproval,
-    permissions: action === "approve_all" ? { ...prev.permissions, autoApprove: true } : prev.permissions,
-  };
-}
-
-function applyStreamEventToTurn(turn: LiveAssistantTurn, event: SseEvent, nextId: () => string): LiveAssistantTurn {
-  switch (event.kind) {
-    case "status": {
-      const last = turn.segments[turn.segments.length - 1];
-      return last && last.kind === "markdown" ? turn : { ...turn, thinkingLabel: event.message || "Processando…" };
-    }
-    case "token":
-      return event.text
-        ? {
-            ...turn,
-            agentName: resolveTurnAgentName(turn.agentName, event.agentName),
-            thinkingLabel: null,
-            segments: appendTokenSegment(turn.segments, event.text, nextId),
-          }
-        : turn;
-    case "tool_start": {
-      const tool: ToolCallRecord = {
-        toolCallId: event.toolCallId,
-        toolName: event.toolName,
-        toolArgs: event.toolArgs,
-        previewKind: event.previewKind,
-        previewText: event.previewText,
-        agentName: event.agentName,
-        status: "running",
-        toolOutput: null,
-      };
-      return {
-        ...turn,
-        agentName: resolveTurnAgentName(turn.agentName, event.agentName),
-        thinkingLabel: `Executando ${event.toolName}…`,
-        segments: [...turn.segments, { kind: "tool", id: nextId(), tool }],
-      };
-    }
-    case "approval_required":
-      return { ...turn, thinkingLabel: "Aguardando confirmação humana…" };
-    case "approval_resolved":
-      return {
-        ...turn,
-        thinkingLabel: event.action === "reject" ? "Ajustando plano após recusa…" : "Executando ferramenta aprovada…",
-      };
-    case "tool_end":
-      return {
-        ...turn,
-        agentName: resolveTurnAgentName(turn.agentName, event.agentName),
-        thinkingLabel: "Analisando resultado…",
-        segments: completeToolSegment(turn.segments, event, nextId),
-      };
-    case "final": {
-      const hasMarkdown = turn.segments.some((seg) => seg.kind === "markdown");
-      const finalSegment: LiveTurnSegment | null =
-        !hasMarkdown && event.text ? { kind: "markdown", id: nextId(), text: event.text } : null;
-      return {
-        ...turn,
-        agentName: resolveTurnAgentName(turn.agentName, event.agentName),
-        thinkingLabel: null,
-        segments: finalSegment ? [...turn.segments, finalSegment] : turn.segments,
-      };
-    }
-    case "error": {
-      const message = event.rollbackMessage ? `${event.message} (${event.rollbackMessage})` : event.message;
-      return {
-        ...turn,
-        thinkingLabel: null,
-        segments: [...turn.segments, { kind: "error", id: nextId(), message }],
-      };
-    }
-    case "done":
-      return { ...turn, thinkingLabel: null, footer: formatDoneFooter(event.state) };
-    default: {
-      const _exhaustive: never = event;
-      return _exhaustive;
-    }
-  }
+function isAbortError(error: unknown, signal: AbortSignal): boolean {
+  return signal.aborted || (error instanceof Error && error.name === "AbortError");
 }
 
 export function useHarnessSession(api?: HarnessApiClient): UseHarnessSessionReturn {
   const client = useMemo<HarnessApiClient>(() => api ?? createHarnessApi(), [api]);
 
   const [harnessState, setHarnessState] = useState<HarnessState | null>(null);
+  const [workspaceTree, setWorkspaceTree] = useState<WorkspaceTreeSnapshot | null>(null);
   const [theme, setTheme] = useState<WebTheme>(readStoredTheme);
   const [liveTurn, setLiveTurn] = useState<LiveAssistantTurn | null>(null);
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
@@ -223,11 +87,17 @@ export function useHarnessSession(api?: HarnessApiClient): UseHarnessSessionRetu
 
   const stateRef = useRef<HarnessState | null>(null);
   const streamingRef = useRef<boolean>(false);
+  const streamAbortRef = useRef<AbortController | null>(null);
   const idCounterRef = useRef<number>(0);
   const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
 
   stateRef.current = harnessState;
   streamingRef.current = isStreaming;
+
+  const pipeline = useMemo<ExecutionPipelineState>(
+    () => deriveExecutionPipeline(harnessState, liveTurn, isStreaming),
+    [harnessState, liveTurn, isStreaming],
+  );
 
   const nextId = useCallback((prefix: string): string => {
     idCounterRef.current += 1;
@@ -253,9 +123,25 @@ export function useHarnessSession(api?: HarnessApiClient): UseHarnessSessionRetu
     [nextId],
   );
 
+  const syncWorkspaceTree = useCallback(
+    async (notifyOnError: boolean): Promise<void> => {
+      try {
+        setWorkspaceTree(await client.fetchWorkspaceTree());
+      } catch (error: unknown) {
+        if (notifyOnError) notify("Erro ao carregar arquivos", formatErrorMessage(error), "error");
+      }
+    },
+    [client, notify],
+  );
+
+  const refreshWorkspaceTree = useCallback(async (): Promise<void> => {
+    await syncWorkspaceTree(true);
+  }, [syncWorkspaceTree]);
+
   useEffect(() => {
     const timers = toastTimersRef.current;
     return () => {
+      streamAbortRef.current?.abort();
       for (const timer of timers) clearTimeout(timer);
       timers.clear();
     };
@@ -273,6 +159,9 @@ export function useHarnessSession(api?: HarnessApiClient): UseHarnessSessionRetu
       .catch((error: unknown) => {
         if (active) notify("Erro ao sincronizar estado", formatErrorMessage(error), "error");
       });
+    void client.fetchWorkspaceTree()
+      .then((tree) => { if (active) setWorkspaceTree(tree); })
+      .catch(() => undefined);
     return () => { active = false; };
   }, [client, hydrateState, notify]);
 
@@ -293,6 +182,13 @@ export function useHarnessSession(api?: HarnessApiClient): UseHarnessSessionRetu
     [client, notify, theme],
   );
 
+  const stopStreaming = useCallback((): void => {
+    const controller = streamAbortRef.current;
+    if (controller && !controller.signal.aborted) {
+      controller.abort();
+    }
+  }, []);
+
   const sendMessage = useCallback(
     async (rawMessage: string): Promise<void> => {
       const message = rawMessage.trim();
@@ -307,8 +203,11 @@ export function useHarnessSession(api?: HarnessApiClient): UseHarnessSessionRetu
       }
 
       const initialHistoryLength = stateRef.current?.session.history.length ?? 0;
+      const controller = new AbortController();
+      streamAbortRef.current = controller;
       let syncedFromDone = false;
       let hadError = false;
+      let aborted = false;
 
       setIsStreaming(true);
       streamingRef.current = true;
@@ -330,9 +229,7 @@ export function useHarnessSession(api?: HarnessApiClient): UseHarnessSessionRetu
           setHarnessState((prev) => applyResolvedApprovalState(prev, event.action, event.approvalId));
         } else if (event.kind === "error") {
           hadError = true;
-          const detail = event.rollbackMessage
-            ? `${event.message} (${event.rollbackMessage})`
-            : event.message;
+          const detail = event.rollbackMessage ? `${event.message} (${event.rollbackMessage})` : event.message;
           notify("Erro na execução", detail, "error");
         } else if (event.kind === "done") {
           syncedFromDone = true;
@@ -344,33 +241,41 @@ export function useHarnessSession(api?: HarnessApiClient): UseHarnessSessionRetu
       };
 
       try {
-        await client.streamChat(message, handleEvent);
+        await client.streamChat(message, handleEvent, controller.signal);
       } catch (error: unknown) {
-        const errorMsg = formatErrorMessage(error);
-        setLiveTurn((prev) =>
-          prev
-            ? {
-                ...prev,
-                thinkingLabel: null,
-                segments: [...prev.segments, { kind: "error", id: nextId("seg"), message: errorMsg }],
-              }
-            : prev,
-        );
-        notify("Falha na conexão", errorMsg, "error");
+        if (isAbortError(error, controller.signal)) {
+          aborted = true;
+          setLiveTurn(null);
+          notify("Execução interrompida", "O turno foi cancelado pelo usuário.", "warning");
+        } else {
+          const errorMsg = formatErrorMessage(error);
+          setLiveTurn((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  thinkingLabel: null,
+                  segments: [...prev.segments, { kind: "error", id: nextId("seg"), message: errorMsg }],
+                }
+              : prev,
+          );
+          notify("Falha na conexão", errorMsg, "error");
+        }
       } finally {
+        if (streamAbortRef.current === controller) streamAbortRef.current = null;
         setIsStreaming(false);
         streamingRef.current = false;
         setHarnessState((prev) => (prev ? { ...prev, pendingApproval: null, phase: "idle" } : prev));
         if (!syncedFromDone) {
           try {
-            hydrateState(await client.fetchState());
+            hydrateState(await client.fetchState(), aborted);
           } catch (error: unknown) {
             notify("Erro ao sincronizar estado", formatErrorMessage(error), "error");
           }
         }
+        await syncWorkspaceTree(false);
       }
     },
-    [client, hydrateState, nextId, notify, updateTheme],
+    [client, hydrateState, nextId, notify, syncWorkspaceTree, updateTheme],
   );
 
   const runNotified = useCallback(
@@ -467,10 +372,11 @@ export function useHarnessSession(api?: HarnessApiClient): UseHarnessSessionRetu
       await runNotified("Erro ao trocar workspace", async () => {
         const nextState = await client.updateWorkspace(cleaned);
         hydrateState(nextState, true);
+        await syncWorkspaceTree(false);
         notify("Workspace atualizado", nextState.workspace, "success");
       });
     },
-    [client, hydrateState, notify, runNotified],
+    [client, hydrateState, notify, runNotified, syncWorkspaceTree],
   );
 
   const executeUndo = useCallback(async (): Promise<void> => {
@@ -478,17 +384,19 @@ export function useHarnessSession(api?: HarnessApiClient): UseHarnessSessionRetu
     await runNotified("Erro no rollback", async () => {
       const result = await client.executeUndo();
       setHarnessState(result.state);
+      await syncWorkspaceTree(false);
       notify(
         result.ok ? "Rollback concluído" : "Rollback não aplicado",
         formatUndoDetail(result),
         result.ok ? "success" : "warning",
       );
     });
-  }, [client, notify, runNotified]);
+  }, [client, notify, runNotified, syncWorkspaceTree]);
 
   return {
-    harnessState, theme, liveTurn, isStreaming, submittingApproval, providerFeedback, toasts,
-    sendMessage, submitApproval, createNewSession, selectSession, updateTheme,
-    toggleAutoApprove, applyProvider, switchWorkspace, executeUndo, notify,
+    harnessState, workspaceTree, pipeline, theme, liveTurn, isStreaming, submittingApproval,
+    providerFeedback, toasts, sendMessage, stopStreaming, submitApproval, createNewSession,
+    selectSession, updateTheme, toggleAutoApprove, applyProvider, switchWorkspace,
+    refreshWorkspaceTree, executeUndo, notify,
   };
 }

@@ -169,4 +169,62 @@ describe("createHarnessApi", () => {
       agentName: "SWE-Agent",
     });
   });
+
+  it("fetches and parses /api/workspace/tree", async () => {
+    const fetchMock = vi.fn<FetchLike>(async (input) => {
+      if (String(input) === "/api/workspace/tree") {
+        return jsonResponse({
+          root_name: "project",
+          workspace: "/ws/project",
+          entries: [
+            {
+              name: "src",
+              path: "src",
+              kind: "dir",
+              children: [{ name: "index.ts", path: "src/index.ts", kind: "file", children: [] }],
+            },
+          ],
+        });
+      }
+      return jsonResponse({ detail: "Not found" }, 404);
+    });
+
+    const api = createHarnessApi(fetchMock);
+    const tree = await api.fetchWorkspaceTree();
+    expect(tree).toEqual({
+      rootName: "project",
+      workspace: "/ws/project",
+      entries: [
+        {
+          name: "src",
+          path: "src",
+          kind: "dir",
+          children: [{ name: "index.ts", path: "src/index.ts", kind: "file", children: [] }],
+        },
+      ],
+    });
+  });
+
+  it("forwards AbortSignal to fetch during streamChat", async () => {
+    let capturedSignal: AbortSignal | null | undefined;
+    const controller = new AbortController();
+    const fetchMock = vi.fn<FetchLike>(async (_input, init) => {
+      capturedSignal = init?.signal;
+      if (init?.signal?.aborted) {
+        const abortError = new Error("The operation was aborted.");
+        abortError.name = "AbortError";
+        throw abortError;
+      }
+      return chunkedSseResponse([]);
+    });
+
+    const api = createHarnessApi(fetchMock);
+    await api.streamChat("hello", () => undefined, controller.signal);
+    expect(capturedSignal).toBe(controller.signal);
+
+    controller.abort();
+    await expect(api.streamChat("hello", () => undefined, controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+  });
 });

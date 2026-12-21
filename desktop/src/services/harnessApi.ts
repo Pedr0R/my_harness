@@ -5,18 +5,21 @@ import type {
   ThemeUpdateResult,
   UndoResult,
   WebTheme,
+  WorkspaceTreeSnapshot,
 } from "../models/harnessTypes";
 import {
   parseHarnessState,
   parseSseEvent,
   parseThemeUpdateResult,
   parseUndoResult,
+  parseWorkspaceTree,
 } from "../models/parsers";
 
 export type FetchLike = typeof fetch;
 
 export interface HarnessApiClient {
   fetchState(): Promise<HarnessState>;
+  fetchWorkspaceTree(): Promise<WorkspaceTreeSnapshot>;
   createNewSession(): Promise<HarnessState>;
   selectSession(sessionId: string): Promise<HarnessState>;
   updateTheme(theme: WebTheme): Promise<ThemeUpdateResult>;
@@ -25,7 +28,7 @@ export interface HarnessApiClient {
   updateWorkspace(workspace: string): Promise<HarnessState>;
   executeUndo(): Promise<UndoResult>;
   submitApproval(approvalId: string, action: ApprovalAction, reason?: string): Promise<void>;
-  streamChat(message: string, onEvent: (event: SseEvent) => void): Promise<void>;
+  streamChat(message: string, onEvent: (event: SseEvent) => void, signal?: AbortSignal): Promise<void>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -161,6 +164,11 @@ export function createHarnessApi(fetchImpl?: FetchLike): HarnessApiClient {
       return parseHarnessState(raw);
     },
 
+    async fetchWorkspaceTree(): Promise<WorkspaceTreeSnapshot> {
+      const raw = await requestJson(fetchFn, "/api/workspace/tree");
+      return parseWorkspaceTree(raw);
+    },
+
     async createNewSession(): Promise<HarnessState> {
       const raw = await requestJson(fetchFn, "/api/sessions/new", { method: "POST" });
       return parseHarnessState(raw);
@@ -226,11 +234,16 @@ export function createHarnessApi(fetchImpl?: FetchLike): HarnessApiClient {
       });
     },
 
-    async streamChat(message: string, onEvent: (event: SseEvent) => void): Promise<void> {
+    async streamChat(
+      message: string,
+      onEvent: (event: SseEvent) => void,
+      signal?: AbortSignal,
+    ): Promise<void> {
       const response = await fetchFn("/api/chat/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ message }),
+        signal,
       });
       if (!response.ok) {
         const errorText = await response.text();

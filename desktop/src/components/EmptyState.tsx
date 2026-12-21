@@ -50,11 +50,13 @@ export function EmptyState({
       <div className="empty-card">
         <RigMascot variant="hero" />
         <h1 className="empty-title">
-          <span className="brand-glyph" aria-hidden="true">◈</span> myhns
-          <span id="empty-version" className="version-badge">{versionText}</span>
+          my-harness
+          <span id="empty-version" className="version-badge">
+            {versionText}
+          </span>
         </h1>
         <p className="empty-subtitle">
-          SWE-Agent local com ferramentas de arquivo, shell, diffs e aprovação humana.
+          SWE-Agent local com ferramentas de arquivo, shell, diffs, Git checkpoints e aprovação humana.
         </p>
         <div className="empty-meta">
           <div className="empty-meta-row">
@@ -65,11 +67,15 @@ export function EmptyState({
           </div>
           <div className="empty-meta-row">
             <span className="empty-meta-key">Guardrails</span>
-            <span id="empty-guardrails" className="empty-meta-val">{guardrailsLabel}</span>
+            <span id="empty-guardrails" className="empty-meta-val">
+              {guardrailsLabel}
+            </span>
           </div>
           <div className="empty-meta-row">
             <span className="empty-meta-key">Modelo</span>
-            <span id="empty-model" className="empty-meta-val mono">{providerModel}</span>
+            <span id="empty-model" className="empty-meta-val mono">
+              {providerModel}
+            </span>
           </div>
         </div>
         <div className="starter-chips" aria-label="Sugestões rápidas">

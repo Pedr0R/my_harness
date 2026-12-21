@@ -18,7 +18,34 @@ export const GUARDRAIL_KEYS = [
 ] as const;
 export type GuardrailKey = (typeof GUARDRAIL_KEYS)[number];
 
+export const PIPELINE_STAGES = [
+  "prompt",
+  "thought",
+  "tool",
+  "verification",
+  "completed",
+] as const;
+export type PipelineStageKey = (typeof PIPELINE_STAGES)[number];
+
 export const DEFAULT_AGENT_NAME = "SWE-Agent";
+
+export interface ExecutionPipelineState {
+  readonly activeStage: PipelineStageKey;
+  readonly activeToolName: string | null;
+}
+
+export interface WorkspaceTreeNode {
+  readonly name: string;
+  readonly path: string;
+  readonly kind: "dir" | "file";
+  readonly children: readonly WorkspaceTreeNode[];
+}
+
+export interface WorkspaceTreeSnapshot {
+  readonly rootName: string;
+  readonly workspace: string;
+  readonly entries: readonly WorkspaceTreeNode[];
+}
 
 export interface ProviderSummary {
   readonly name: string;
@@ -30,6 +57,7 @@ export interface ProviderSummary {
 export interface CheckpointSummary {
   readonly status: "ativo" | "indisponível" | "desabilitado";
   readonly availableUndos: number;
+  readonly gitBranch: string | null;
 }
 
 export interface GuardrailsSummary {
@@ -61,6 +89,7 @@ export interface ToolCallRecord {
   readonly agentName: string;
   readonly status: "running" | "done" | "failed";
   readonly toolOutput: string | null;
+  readonly durationMs: number | null;
 }
 
 export interface SavedSessionMeta {
@@ -115,6 +144,7 @@ export interface HarnessState {
   readonly guardrails: GuardrailsSummary;
   readonly permissions: PermissionsSummary;
   readonly metrics: SessionMetrics;
+  readonly tools: readonly string[];
   readonly session: ActiveSessionSnapshot;
   readonly pendingApproval: PendingApproval | null;
   readonly sessions: readonly SavedSessionMeta[];
@@ -159,6 +189,7 @@ export type SseEvent =
       readonly toolName: string;
       readonly toolOutput: string;
       readonly failed: boolean;
+      readonly durationMs: number | null;
       readonly agentName: string;
     }
   | { readonly kind: "final"; readonly text: string; readonly agentName: string }

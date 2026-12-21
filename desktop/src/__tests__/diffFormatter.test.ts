@@ -3,6 +3,7 @@ import {
   classifyDiffLines,
   formatCostLimitUsd,
   formatCostUsd,
+  formatDurationMs,
   summarizeToolArgs,
 } from "../services/diffFormatter";
 
@@ -58,5 +59,23 @@ describe("formatCostUsd & formatCostLimitUsd", () => {
     expect(formatCostLimitUsd(1)).toBe("$1.00");
     expect(formatCostLimitUsd(0.25)).toBe("$0.2500");
     expect(formatCostLimitUsd(Number.POSITIVE_INFINITY)).toBe("$0.00");
+  });
+});
+
+describe("formatDurationMs", () => {
+  it("returns null for null, negative, or non-finite values", () => {
+    expect(formatDurationMs(null)).toBeNull();
+    expect(formatDurationMs(-5)).toBeNull();
+    expect(formatDurationMs(Number.NaN)).toBeNull();
+    expect(formatDurationMs(Number.POSITIVE_INFINITY)).toBeNull();
+  });
+
+  it("formats sub-100ms in ms and >= 100ms in tenths of a second", () => {
+    expect(formatDurationMs(0)).toBe("0ms");
+    expect(formatDurationMs(42.4)).toBe("42ms");
+    expect(formatDurationMs(99)).toBe("99ms");
+    expect(formatDurationMs(100)).toBe("0.1s");
+    expect(formatDurationMs(600)).toBe("0.6s");
+    expect(formatDurationMs(1420)).toBe("1.4s");
   });
 });
