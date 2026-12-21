@@ -6,6 +6,7 @@ import {
   type PendingApproval,
 } from "../models/harnessTypes";
 import { classifyDiffLines } from "../services/diffFormatter";
+import { IconAlert, IconCheck, IconClose } from "./Icons";
 
 export interface HitlBannerProps {
   readonly pendingApproval: PendingApproval | null;
@@ -91,7 +92,8 @@ export function HitlBanner({
       <div className="hitl-card" data-testid="hitl-card" role="alertdialog" aria-labelledby="hitl-title">
         <div className="hitl-header">
           <div className="hitl-badge" id="hitl-title">
-            <span aria-hidden="true">▲</span> Confirmação humana necessária
+            <IconAlert size={14} />
+            <span>Confirmação humana necessária</span>
           </div>
           <div className="hitl-meta">
             <span id="hitl-tool-name" className="hitl-tool-pill mono">
@@ -119,7 +121,7 @@ export function HitlBanner({
             id="hitl-reason-input"
             className="field-control hitl-reason-input"
             type="text"
-            placeholder="Motivo da recusa (opcional — enviado ao agente se recusar)"
+            placeholder="Motivo da recusa (opcional, enviado ao agente se recusar)"
             data-testid="hitl-reason-input"
             aria-label="Motivo da recusa"
             value={reason}
@@ -135,7 +137,8 @@ export function HitlBanner({
               data-testid="hitl-approve-btn"
               onClick={() => handleAction("approve")}
             >
-              ✓ Aprovar
+              <IconCheck size={13} />
+              <span>Aprovar</span>
             </button>
             <button
               id="hitl-reject-btn"
@@ -145,7 +148,8 @@ export function HitlBanner({
               data-testid="hitl-reject-btn"
               onClick={() => handleAction("reject")}
             >
-              ✕ Recusar
+              <IconClose size={13} />
+              <span>Recusar</span>
             </button>
             <button
               id="hitl-approve-all-btn"
@@ -155,7 +159,8 @@ export function HitlBanner({
               data-testid="hitl-approve-all-btn"
               onClick={() => handleAction("approve_all")}
             >
-              ▲ Aprovar todas na sessão
+              <IconAlert size={13} />
+              <span>Aprovar todas na sessão</span>
             </button>
           </div>
         </div>

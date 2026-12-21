@@ -2,24 +2,37 @@ import { useState } from "react";
 import type { ReactElement } from "react";
 import { DEFAULT_AGENT_NAME, type ToolCallRecord } from "../models/harnessTypes";
 import { classifyDiffLines, formatDurationMs, summarizeToolArgs } from "../services/diffFormatter";
+import { IconBolt, IconCheck, IconChevronRight, IconClose, IconWrench } from "./Icons";
 
 export interface ToolCallCardProps {
   readonly tool: ToolCallRecord;
 }
 
-function formatStatusBadge(tool: ToolCallRecord): {
-  readonly text: string;
-  readonly className: string;
-} {
+function renderStatusBadge(tool: ToolCallRecord): ReactElement {
   const formattedDuration = formatDurationMs(tool.durationMs);
   const durationSuffix = formattedDuration !== null ? ` (${formattedDuration})` : "";
   switch (tool.status) {
     case "running":
-      return { text: "▸ EXECUTANDO", className: "tool-status-pill is-running" };
+      return (
+        <span className="tool-status-pill is-running">
+          <IconChevronRight size={11} />
+          <span>EXECUTANDO</span>
+        </span>
+      );
     case "done":
-      return { text: `✓ SUCESSO${durationSuffix}`, className: "tool-status-pill is-done" };
+      return (
+        <span className="tool-status-pill is-done">
+          <IconCheck size={11} />
+          <span>{`SUCESSO${durationSuffix}`}</span>
+        </span>
+      );
     case "failed":
-      return { text: `✕ ERRO${durationSuffix}`, className: "tool-status-pill is-failed" };
+      return (
+        <span className="tool-status-pill is-failed">
+          <IconClose size={11} />
+          <span>{`ERRO${durationSuffix}`}</span>
+        </span>
+      );
     default: {
       const _exhaustive: never = tool.status;
       return _exhaustive;
@@ -40,9 +53,7 @@ function synthesizeSearchReplaceDiff(args: Readonly<Record<string, unknown>>): s
 }
 
 function resolveDiffSource(tool: ToolCallRecord): string {
-  if (tool.previewText.trim().length > 0) {
-    return tool.previewText;
-  }
+  if (tool.previewText.trim().length > 0) return tool.previewText;
   if (tool.toolName === "apply_patch" && typeof tool.toolArgs.patch === "string") {
     return tool.toolArgs.patch;
   }
@@ -89,16 +100,14 @@ export function ToolCallCard({ tool }: ToolCallCardProps): ReactElement {
     () => tool.status === "running" || tool.previewKind === "diff",
   );
 
-  const badge = formatStatusBadge(tool);
   const showSubagent = Boolean(tool.agentName && tool.agentName !== DEFAULT_AGENT_NAME);
   const summaryText = summarizeToolArgs(tool.toolName, tool.toolArgs);
 
   const outputText = tool.toolOutput;
   const outputLines = outputText ? outputText.split(/\r?\n/).length : 0;
-  const outputGlyph = tool.status === "failed" ? "✕" : "✓";
   const outputLabel = outputText
-    ? `${outputGlyph} Saída (${outputLines} ${outputLines === 1 ? "linha" : "linhas"})`
-    : `${outputGlyph} Saída (vazia)`;
+    ? `Saída (${outputLines} ${outputLines === 1 ? "linha" : "linhas"})`
+    : "Saída (vazia)";
 
   return (
     <details
@@ -109,9 +118,9 @@ export function ToolCallCard({ tool }: ToolCallCardProps): ReactElement {
       <summary className="tool-summary" aria-expanded={isOpen}>
         <span className="tool-summary-left">
           <span className="tool-lead-icon" aria-hidden="true">
-            {tool.status === "running" ? "⚡" : "⚙"}
+            {tool.status === "running" ? <IconBolt size={13} /> : <IconWrench size={13} />}
           </span>
-          <span className="tool-kicker">EXECUÇÃO DE FERRAMENTA:</span>
+          <span className="tool-kicker">FERRAMENTA</span>
           <span className="tool-name">{tool.toolName || "tool"}</span>
           {showSubagent ? <span className="subagent-badge">{tool.agentName}</span> : null}
           {summaryText ? (
@@ -122,9 +131,9 @@ export function ToolCallCard({ tool }: ToolCallCardProps): ReactElement {
         </span>
 
         <span className="tool-summary-right">
-          <span className={badge.className}>{badge.text}</span>
+          {renderStatusBadge(tool)}
           <span className="tool-chevron" aria-hidden="true">
-            ▸
+            <IconChevronRight size={12} />
           </span>
         </span>
       </summary>
@@ -134,7 +143,10 @@ export function ToolCallCard({ tool }: ToolCallCardProps): ReactElement {
 
         {outputText !== null ? (
           <details className="tool-output-details" open={tool.status === "failed"}>
-            <summary>{outputLabel}</summary>
+            <summary>
+              {tool.status === "failed" ? <IconClose size={12} /> : <IconCheck size={12} />}
+              <span>{outputLabel}</span>
+            </summary>
             <pre className="tool-output-pre">{outputText || "(sem saída)"}</pre>
           </details>
         ) : null}

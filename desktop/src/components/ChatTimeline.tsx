@@ -8,6 +8,7 @@ import {
   type ToastKind,
 } from "../models/harnessTypes";
 import { renderMarkdownHtml } from "../services/markdownRenderer";
+import { IconClose, IconUser } from "./Icons";
 import { RigMascot } from "./RigMascot";
 import { ToolCallCard } from "./ToolCallCard";
 
@@ -22,18 +23,13 @@ export interface ChatTimelineProps {
 }
 
 function formatAssistantTitle(agentName: string): string {
-  if (agentName && agentName !== DEFAULT_AGENT_NAME) {
-    return `my-harness · ${agentName}`;
-  }
-  return "my-harness Agent";
+  return agentName && agentName !== DEFAULT_AGENT_NAME ? `my-harness · ${agentName}` : "my-harness Agent";
 }
 
 function formatTimestamp(raw: string): string {
   if (!raw) return "";
   const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) {
-    return raw;
-  }
+  if (Number.isNaN(parsed.getTime())) return raw;
   return parsed.toLocaleString("pt-BR", {
     day: "2-digit",
     month: "2-digit",
@@ -57,7 +53,8 @@ function renderLiveSegment(segment: LiveTurnSegment): ReactElement {
     case "error":
       return (
         <div key={segment.id} className="inline-error-callout">
-          ✕ {segment.message}
+          <IconClose size={13} />
+          <span>{segment.message}</span>
         </div>
       );
     default: {
@@ -80,20 +77,14 @@ async function copyTextToClipboard(text: string): Promise<void> {
   try {
     textarea.select();
     const copied = document.execCommand("copy");
-    if (!copied) {
-      throw new Error("Falha ao copiar conteúdo para a área de transferência.");
-    }
+    if (!copied) throw new Error("Falha ao copiar conteúdo para a área de transferência.");
   } finally {
     textarea.remove();
   }
 }
 
 export function ChatTimeline({
-  history,
-  liveTurn,
-  hasPendingApproval,
-  emptyState,
-  onNotify,
+  history, liveTurn, hasPendingApproval, emptyState, onNotify,
 }: ChatTimelineProps): ReactElement {
   const scrollContainerRef = useRef<HTMLElement | null>(null);
   const nearBottomRef = useRef<boolean>(true);
@@ -103,23 +94,17 @@ export function ChatTimeline({
   function handleScroll(): void {
     const el = scrollContainerRef.current;
     if (!el) return;
-    nearBottomRef.current =
-      el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_THRESHOLD_PX;
+    nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_THRESHOLD_PX;
   }
 
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-
     const historyChanged = history.length !== prevHistoryLengthRef.current;
     const liveTurnStarted = liveTurn !== null && liveTurn.id !== prevLiveTurnIdRef.current;
-
     prevHistoryLengthRef.current = history.length;
     prevLiveTurnIdRef.current = liveTurn?.id ?? null;
-
-    if (historyChanged || liveTurnStarted || nearBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
-    }
+    if (historyChanged || liveTurnStarted || nearBottomRef.current) el.scrollTop = el.scrollHeight;
   }, [history, liveTurn, hasPendingApproval]);
 
   function handleMessagesClick(event: MouseEvent<HTMLDivElement>): void {
@@ -130,18 +115,14 @@ export function ChatTimeline({
     if (copyBtn instanceof HTMLButtonElement) {
       const encoded = copyBtn.dataset.copyRaw ?? "";
       let decoded = encoded;
-      try {
-        decoded = decodeURIComponent(encoded);
-      } catch {
-        decoded = encoded;
-      }
+      try { decoded = decodeURIComponent(encoded); } catch { decoded = encoded; }
       void copyTextToClipboard(decoded)
         .then(() => {
           if (copyBtn.dataset.copied === "1") return;
           copyBtn.dataset.copied = "1";
           const prevLabel = copyBtn.dataset.defaultLabel ?? copyBtn.textContent ?? "Copiar";
           copyBtn.dataset.defaultLabel = prevLabel;
-          copyBtn.textContent = "Copiado ✓";
+          copyBtn.textContent = "Copiado";
           window.setTimeout(() => {
             copyBtn.textContent = prevLabel;
             delete copyBtn.dataset.copied;
@@ -183,7 +164,9 @@ export function ChatTimeline({
           entry.speaker === "user" ? (
             <article key={`user_${index}_${entry.timestamp}`} className="msg-user">
               <div className="msg-user-header">
-                <span className="msg-user-avatar" aria-hidden="true">❯</span>
+                <span className="msg-user-avatar" aria-hidden="true">
+                  <IconUser size={13} />
+                </span>
                 <span className="msg-user-label">Você</span>
                 {entry.timestamp ? (
                   <span className="msg-timestamp mono">{formatTimestamp(entry.timestamp)}</span>
@@ -222,7 +205,9 @@ export function ChatTimeline({
           <>
             <article className="msg-user">
               <div className="msg-user-header">
-                <span className="msg-user-avatar" aria-hidden="true">❯</span>
+                <span className="msg-user-avatar" aria-hidden="true">
+                  <IconUser size={13} />
+                </span>
                 <span className="msg-user-label">Você</span>
               </div>
               <div className="msg-user-body">{liveTurn.userPrompt}</div>

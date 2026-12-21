@@ -1,28 +1,44 @@
 import { useEffect, useRef } from "react";
 import type { FormEvent, KeyboardEvent, ReactElement } from "react";
 import { WEB_THEMES, type ToastKind, type WebTheme } from "../models/harnessTypes";
+import { IconBolt, IconSend, IconStop, IconTerminal, IconUndo } from "./Icons";
 
 const MAX_TEXTAREA_HEIGHT_PX = 160;
 const THEME_COMMAND_RE = /^\/theme\s+([a-z0-9_-]+)$/i;
 
+type QuickActionIcon = "bolt" | "terminal";
+
 interface QuickPromptAction {
   readonly label: string;
-  readonly icon: string;
+  readonly icon: QuickActionIcon;
   readonly prompt: string;
 }
 
 const QUICK_ACTIONS: readonly QuickPromptAction[] = [
   {
     label: "Rodar testes",
-    icon: "⚡",
+    icon: "bolt",
     prompt: "Execute a suíte de testes do projeto e me informe se há falhas.",
   },
   {
     label: "Git status",
-    icon: ">_",
+    icon: "terminal",
     prompt: "Verifique o git status e explique as alterações pendentes no workspace.",
   },
 ];
+
+function renderQuickActionIcon(icon: QuickActionIcon): ReactElement {
+  switch (icon) {
+    case "bolt":
+      return <IconBolt size={12} />;
+    case "terminal":
+      return <IconTerminal size={12} />;
+    default: {
+      const _exhaustive: never = icon;
+      return _exhaustive;
+    }
+  }
+}
 
 function isWebTheme(value: string): value is WebTheme {
   return WEB_THEMES.some((theme) => theme === value);
@@ -64,9 +80,7 @@ export function Composer({
   }, [value]);
 
   useEffect(() => {
-    if (focusSignal > 0) {
-      textareaRef.current?.focus();
-    }
+    if (focusSignal > 0) textareaRef.current?.focus();
   }, [focusSignal]);
 
   function submitCurrentValue(): void {
@@ -113,9 +127,9 @@ export function Composer({
   }
 
   const statusHint = hasPendingApproval
-    ? "Aguardando aprovação humana…"
+    ? "Aguardando aprovação humana..."
     : isStreaming
-      ? "Agente em execução…"
+      ? "Agente em execução..."
       : "";
 
   return (
@@ -129,7 +143,7 @@ export function Composer({
           value={value}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Envie uma tarefa ao agente… (ou /undo, /theme dark|light|colorblind)"
+          placeholder="Envie uma tarefa ao agente... (/undo, /theme dark|light|colorblind)"
           data-testid="chat-input"
           aria-label="Mensagem para o agente"
         />
@@ -143,7 +157,8 @@ export function Composer({
               title="Reverter última alteração (/undo)"
               onClick={onRequestUndo}
             >
-              ↶ /undo
+              <IconUndo size={12} />
+              <span>/undo</span>
             </button>
             {QUICK_ACTIONS.map((action) => (
               <button
@@ -153,7 +168,8 @@ export function Composer({
                 disabled={inputBlocked}
                 onClick={() => fillQuickPrompt(action.prompt)}
               >
-                <span aria-hidden="true">{action.icon}</span> {action.label}
+                {renderQuickActionIcon(action.icon)}
+                <span>{action.label}</span>
               </button>
             ))}
           </div>
@@ -169,7 +185,8 @@ export function Composer({
                   void onStopStreaming();
                 }}
               >
-                ■ Interromper
+                <IconStop size={12} />
+                <span>Interromper</span>
               </button>
             ) : null}
 
@@ -180,7 +197,8 @@ export function Composer({
               disabled={inputBlocked}
               data-testid="send-btn"
             >
-              ➤ Enviar
+              <IconSend size={13} />
+              <span>Enviar</span>
             </button>
           </div>
         </div>

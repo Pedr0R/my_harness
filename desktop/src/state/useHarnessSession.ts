@@ -215,7 +215,7 @@ export function useHarnessSession(api?: HarnessApiClient): UseHarnessSessionRetu
         id: nextId("turn"),
         userPrompt: message,
         agentName: DEFAULT_AGENT_NAME,
-        thinkingLabel: "Pensando…",
+        thinkingLabel: "Pensando...",
         segments: [],
         footer: null,
       });
@@ -354,11 +354,11 @@ export function useHarnessSession(api?: HarnessApiClient): UseHarnessSessionRetu
         const label = [nextState.provider.name || cleanedProvider, nextState.provider.model || cleanedModel]
           .filter(Boolean)
           .join(" · ");
-        setProviderFeedback({ message: `✓ Ativo: ${label}`, kind: "ok" });
+        setProviderFeedback({ message: `Ativo: ${label}`, kind: "ok" });
         notify("Provedor atualizado", label, "success");
       } catch (error: unknown) {
         const errorMsg = formatErrorMessage(error);
-        setProviderFeedback({ message: `✕ ${errorMsg}`, kind: "error" });
+        setProviderFeedback({ message: errorMsg, kind: "error" });
         notify("Erro ao trocar provedor", errorMsg, "error");
       }
     },

@@ -9,6 +9,7 @@ import {
   type WebTheme,
 } from "../models/harnessTypes";
 import { formatCostUsd } from "../services/diffFormatter";
+import { IconCheck, IconClose, IconPlus } from "./Icons";
 
 export interface ProviderFeedback {
   readonly message: string;
@@ -57,7 +58,7 @@ export function Sidebar({
   const turnsLabel = metrics.maxTurns > 0 ? `${metrics.nTurns} / ${metrics.maxTurns}` : `${metrics.nTurns}`;
   const gitBase = checkpoint.gitBranch || checkpoint.status;
   const gitLabel = checkpoint.availableUndos > 0 ? `${gitBase} (${checkpoint.availableUndos} undo)` : gitBase;
-  const providerModelLabel = [provider.name, provider.model].filter(Boolean).join(" · ") || "—";
+  const providerModelLabel = [provider.name, provider.model].filter(Boolean).join(" · ") || "-";
 
   async function handleProviderSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -71,13 +72,14 @@ export function Sidebar({
       <div className="sidebar-mobile-header">
         <span className="section-title">Navegação</span>
         <button id="sidebar-close-btn" className="icon-btn sidebar-close-btn" type="button" aria-label="Fechar barra lateral" onClick={onCloseMobile}>
-          ✕
+          <IconClose size={14} />
         </button>
       </div>
 
       <div className="sidebar-action">
         <button id="new-session-btn" className="btn btn-primary btn-full sidebar-cta" type="button" disabled={isStreaming} data-testid="new-session-btn" onClick={() => { void onCreateNewSession(); }}>
-          <span aria-hidden="true">+</span> Nova Sessão
+          <IconPlus size={14} />
+          <span>Nova Sessão</span>
         </button>
       </div>
 
@@ -132,7 +134,8 @@ export function Sidebar({
 
             {providerFeedback ? (
               <div id="provider-feedback" className={`inline-feedback ${providerFeedback.kind === "ok" ? "is-ok" : "is-error"}`} role="status" aria-live="polite">
-                {providerFeedback.message}
+                {providerFeedback.kind === "ok" ? <IconCheck size={12} /> : <IconClose size={12} />}
+                <span>{providerFeedback.message}</span>
               </div>
             ) : null}
           </form>

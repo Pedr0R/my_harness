@@ -126,14 +126,14 @@
 }
 
 :root {
-  --font-sans: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", "Consolas", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-mono: "Ubuntu Sans Mono", "IBM Plex Mono", "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular, monospace;
   --radius-sm: 7px;
   --radius-md: 11px;
   --radius-lg: 14px;
   --sidebar-width: 252px;
   --inspector-width: 288px;
-  --topbar-height: 68px;
+  --topbar-height: 58px;
+  --bottombar-height: 38px;
 }
 
 *, *::before, *::after {
@@ -146,9 +146,9 @@ html, body, #root {
   height: 100%;
   background: var(--bg);
   color: var(--text);
-  font-family: var(--font-sans);
+  font-family: var(--font-mono);
   font-size: 13.5px;
-  line-height: 1.5;
+  line-height: 1.55;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -158,6 +158,12 @@ html, body, #root {
 
 .mono {
   font-family: var(--font-mono);
+}
+
+.ui-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
 }
 
 ::-webkit-scrollbar {
@@ -223,8 +229,8 @@ html, body, #root {
 }
 
 .rig-avatar--header {
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
 }
 
 .rig-avatar--avatar {
@@ -242,14 +248,12 @@ html, body, #root {
 }
 
 .topbar {
-  min-height: 78px;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  grid-template-rows: auto auto;
+  height: var(--topbar-height);
+  display: flex;
   align-items: center;
-  column-gap: 18px;
-  row-gap: 6px;
-  padding: 8px 16px;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 16px;
   background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
@@ -257,12 +261,11 @@ html, body, #root {
 }
 
 .topbar-left {
-  grid-column: 1;
-  grid-row: 1 / span 2;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 11px;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 .topbar-brand-copy {
@@ -347,9 +350,6 @@ html, body, #root {
 }
 
 .pipeline-stepper {
-  grid-column: 2;
-  grid-row: 2;
-  justify-self: center;
   display: flex;
   align-items: center;
   gap: 5px;
@@ -357,7 +357,7 @@ html, body, #root {
   max-width: 100%;
   overflow-x: auto;
   scrollbar-width: none;
-  padding: 1px 0;
+  padding: 2px 0;
 }
 
 .pipeline-stepper::-webkit-scrollbar {
@@ -365,6 +365,9 @@ html, body, #root {
 }
 
 .pipeline-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 500;
@@ -392,38 +395,69 @@ html, body, #root {
 }
 
 .pipeline-arrow {
+  display: inline-flex;
+  align-items: center;
   color: var(--border);
-  font-size: 11px;
   user-select: none;
+  flex-shrink: 0;
 }
 
 .pipeline-arrow.is-lit {
   color: var(--brand-deep);
 }
 
-.topbar-right {
-  grid-column: 2;
-  grid-row: 1;
-  justify-self: end;
+.bottom-status-bar {
+  height: var(--bottombar-height);
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 16px;
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border);
+  position: relative;
+  z-index: 50;
+  font-variant-numeric: tabular-nums;
+}
+
+.bottom-bar-meta {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.bottom-bar-tags {
+  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 7px;
   flex-shrink: 0;
-  flex-wrap: wrap;
-  justify-content: flex-end;
+}
+
+.guardrail-icon--ok {
+  color: var(--success);
+}
+
+.guardrail-icon--warn {
+  color: var(--warning);
 }
 
 .telemetry-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 10px;
+  padding: 3px 9px;
   border-radius: 999px;
   background: var(--bg-card);
   border: 1px solid var(--border);
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text);
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .telemetry-pill-key {
@@ -445,12 +479,13 @@ html, body, #root {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 11px;
+  padding: 3px 10px;
   border-radius: 999px;
   background: var(--bg-card);
   border: 1px solid var(--border);
   color: var(--text);
-  font-size: 11.5px;
+  font-family: inherit;
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -488,17 +523,9 @@ html, body, #root {
 }
 
 .phase-glyph {
-  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
   line-height: 1;
-}
-
-.phase-glyph--idle {
-  color: var(--success);
-}
-
-.phase-glyph--running {
-  color: var(--success);
-  animation: glyphPulse 1s infinite ease-in-out;
 }
 
 .phase-glyph--approval {
@@ -605,6 +632,7 @@ html, body, #root {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .sessions-list {
@@ -690,6 +718,7 @@ html, body, #root {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .card {
@@ -732,6 +761,9 @@ html, body, #root {
 }
 
 .inline-feedback {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 11px;
   padding: 4px 7px;
   border-radius: var(--radius-sm);
@@ -819,6 +851,7 @@ html, body, #root {
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .btn {
@@ -826,7 +859,7 @@ html, body, #root {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  font-family: var(--font-sans);
+  font-family: var(--font-mono);
   font-size: 12.5px;
   font-weight: 600;
   padding: 7px 12px;
@@ -1014,11 +1047,19 @@ html, body, #root {
   gap: 8px;
 }
 
+.popover--up {
+  top: auto;
+  bottom: calc(100% + 8px);
+}
+
 .popover--warning {
   border-color: var(--warning);
 }
 
 .popover-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   font-weight: 700;
   color: var(--brand);
@@ -1067,6 +1108,9 @@ html, body, #root {
 }
 
 .guardrail-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-family: var(--font-mono);
   font-size: 10.5px;
   font-weight: 600;
@@ -1282,6 +1326,7 @@ html, body, #root {
   font-size: 10.5px;
   color: var(--muted);
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .msg-timeline {
@@ -1379,6 +1424,8 @@ html, body, #root {
 }
 
 .tool-lead-icon {
+  display: inline-flex;
+  align-items: center;
   color: var(--brand);
   flex-shrink: 0;
 }
@@ -1413,12 +1460,16 @@ html, body, #root {
 }
 
 .tool-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-family: var(--font-mono);
   font-size: 10.5px;
   font-weight: 700;
   padding: 2px 8px;
   border-radius: 999px;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .tool-status-pill.is-done {
@@ -1438,8 +1489,9 @@ html, body, #root {
 }
 
 .tool-chevron {
+  display: inline-flex;
+  align-items: center;
   color: var(--muted);
-  font-size: 10px;
   transition: transform 140ms ease;
 }
 
@@ -1509,6 +1561,9 @@ html, body, #root {
 
 .tool-output-details > summary {
   list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 5px 10px;
   cursor: pointer;
   font-family: var(--font-mono);
@@ -1557,6 +1612,9 @@ html, body, #root {
 }
 
 .inline-error-callout {
+  display: flex;
+  align-items: center;
+  gap: 7px;
   background: var(--error-bg);
   border: 1px solid var(--error);
   color: var(--error);
@@ -1756,7 +1814,7 @@ html, body, #root {
   background: transparent;
   border: none;
   color: var(--text);
-  font-family: var(--font-sans);
+  font-family: var(--font-mono);
   font-size: 13.5px;
   line-height: 1.5;
   resize: none;
@@ -1941,15 +1999,25 @@ html, body, #root {
 }
 
 .tree-chevron {
-  width: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
   color: var(--muted);
-  font-size: 10px;
   flex-shrink: 0;
 }
 
 .tree-icon {
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
   flex-shrink: 0;
+}
+
+.tree-row--dir .tree-icon,
+.tree-root-icon {
+  color: var(--brand);
 }
 
 .tree-name {
@@ -2007,10 +2075,11 @@ html, body, #root {
 }
 
 .coupled-tool-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--brand);
-  font-size: 11px;
   width: 16px;
-  text-align: center;
   flex-shrink: 0;
 }
 
@@ -2065,6 +2134,7 @@ html, body, #root {
   color: var(--muted);
   font-size: 10.5px;
   flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .metric-row {
@@ -2087,6 +2157,7 @@ html, body, #root {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text);
+  font-variant-numeric: tabular-nums;
 }
 
 .progress-track {
@@ -2115,7 +2186,7 @@ html, body, #root {
 
 .toast-stack {
   position: fixed;
-  top: 90px;
+  top: 70px;
   right: 18px;
   display: flex;
   flex-direction: column;
@@ -2193,7 +2264,8 @@ html, body, #root {
 
 @media (max-width: 960px) {
   .topbar {
-    display: flex;
+    height: auto;
+    min-height: var(--topbar-height);
     flex-wrap: wrap;
     gap: 8px;
     padding: 8px 12px;
@@ -2201,6 +2273,24 @@ html, body, #root {
 
   .pipeline-stepper {
     order: 3;
+    width: 100%;
+  }
+
+  .bottom-status-bar {
+    height: auto;
+    min-height: var(--bottombar-height);
+    flex-wrap: wrap;
+    padding: 6px 12px;
+    gap: 6px;
+  }
+
+  .bottom-bar-meta {
+    display: none;
+  }
+
+  .bottom-bar-tags {
+    flex-wrap: wrap;
+    justify-content: flex-end;
     width: 100%;
   }
 

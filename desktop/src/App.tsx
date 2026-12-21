@@ -4,16 +4,18 @@ import type {
   CheckpointSummary, GuardrailsSummary, HistoryEntry, ProviderSummary, SessionMetrics,
 } from "./models/harnessTypes";
 import { useHarnessSession } from "./state/useHarnessSession";
+import { BottomStatusBar } from "./components/BottomStatusBar";
 import { ChatTimeline } from "./components/ChatTimeline";
 import { Composer } from "./components/Composer";
 import { EmptyState } from "./components/EmptyState";
 import { HitlBanner } from "./components/HitlBanner";
+import { IconAlert, IconPanelRight, IconUndo } from "./components/Icons";
 import { RightInspector } from "./components/RightInspector";
 import { Sidebar } from "./components/Sidebar";
 import { ToastStack } from "./components/ToastStack";
 import { Topbar } from "./components/Topbar";
 
-const DEFAULT_PROVIDER: ProviderSummary = { name: "", model: "", label: "—", availableProviders: ["gemini"] };
+const DEFAULT_PROVIDER: ProviderSummary = { name: "", model: "", label: "-", availableProviders: ["gemini"] };
 const DEFAULT_CHECKPOINT: CheckpointSummary = { status: "indisponível", availableUndos: 0, gitBranch: null };
 const DEFAULT_GUARDRAILS: GuardrailsSummary = {
   active: 4, total: 4,
@@ -143,11 +145,10 @@ export function App(): ReactElement {
     <>
       <div className="app-shell">
         <Topbar
-          version={version} workspace={workspace} phase={phase} pipeline={pipeline}
-          metrics={metrics} guardrails={guardrails} autoApprove={autoApprove}
+          version={version} workspace={workspace} pipeline={pipeline}
           isBusy={isBusy} isDesktop={isDesktop}
           onOpenSidebar={() => { setMobileInspectorOpen(false); setMobileSidebarOpen(true); }}
-          onToggleAutoApprove={toggleAutoApprove} onSwitchWorkspace={switchWorkspace}
+          onSwitchWorkspace={switchWorkspace}
         />
 
         <div className="workbench-body">
@@ -191,12 +192,12 @@ export function App(): ReactElement {
                       title="Reverter última alteração do agente (/undo)"
                       onClick={(event) => { event.stopPropagation(); setUndoPopoverOpen((p) => !p); }}
                     >
-                      ↶ Rollback
+                      <IconUndo size={13} /><span>Rollback</span>
                     </button>
                   </div>
 
                   <div id="undo-popover" className="popover popover--warning" role="dialog" aria-label="Confirmar rollback" hidden={!undoPopoverOpen}>
-                    <div className="popover-title">▲ Confirmar rollback (/undo)</div>
+                    <div className="popover-title"><IconAlert size={13} /><span>Confirmar rollback (/undo)</span></div>
                     <p className="popover-body">
                       Reverter o workspace para o último Git checkpoint salvo? Arquivos modificados pelo agente serão restaurados.
                     </p>
@@ -212,7 +213,7 @@ export function App(): ReactElement {
                   aria-expanded={mobileInspectorOpen} title="Abrir inspetor de workspace e ferramentas"
                   onClick={() => { setMobileSidebarOpen(false); setMobileInspectorOpen((p) => !p); }}
                 >
-                  ▤ Inspetor
+                  <IconPanelRight size={13} /><span>Inspetor</span>
                 </button>
               </div>
             </div>
@@ -241,6 +242,11 @@ export function App(): ReactElement {
             onRefreshWorkspaceTree={refreshWorkspaceTree} onInsertFilePath={handleInsertFilePath}
           />
         </div>
+
+        <BottomStatusBar
+          phase={phase} metrics={metrics} guardrails={guardrails} provider={provider}
+          workspace={workspace} autoApprove={autoApprove} onToggleAutoApprove={toggleAutoApprove}
+        />
       </div>
       <ToastStack toasts={toasts} />
     </>

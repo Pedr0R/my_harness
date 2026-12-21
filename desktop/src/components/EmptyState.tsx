@@ -42,7 +42,7 @@ export function EmptyState({
   onSelectStarterPrompt,
 }: EmptyStateProps): ReactElement {
   const versionText = version.startsWith("v") ? version : `v${version}`;
-  const providerModel = [provider.name, provider.model].filter(Boolean).join(" · ") || "—";
+  const providerModel = [provider.name, provider.model].filter(Boolean).join(" · ") || "-";
   const guardrailsLabel = `${guardrails.active}/${guardrails.total} ativos`;
 
   return (
@@ -61,8 +61,8 @@ export function EmptyState({
         <div className="empty-meta">
           <div className="empty-meta-row">
             <span className="empty-meta-key">Workspace</span>
-            <span id="empty-workspace" className="empty-meta-val mono" title={workspace || "—"}>
-              {workspace || "—"}
+            <span id="empty-workspace" className="empty-meta-val mono" title={workspace || "-"}>
+              {workspace || "-"}
             </span>
           </div>
           <div className="empty-meta-row">
