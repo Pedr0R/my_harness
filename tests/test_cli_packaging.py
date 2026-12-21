@@ -261,6 +261,39 @@ class TestCliEntrypointAndWorkspaceIntegration(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
+    def test_sibling_module_loader_resolves_transitive_imports_outside_repo(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        main_file = repo_root / "main.py"
+        with tempfile.TemporaryDirectory() as td:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import importlib.util, pathlib, sys\n"
+                        f"main_path = pathlib.Path({str(main_file)!r})\n"
+                        "sys.meta_path = [f for f in sys.meta_path if 'my_harness' not in repr(f)]\n"
+                        "sys.path = [p for p in sys.path if pathlib.Path(p or '.').resolve() != main_path.parent]\n"
+                        "spec = importlib.util.spec_from_file_location('main', main_path)\n"
+                        "mod = importlib.util.module_from_spec(spec)\n"
+                        "sys.modules['main'] = mod\n"
+                        "sys.path.insert(0, str(main_path.parent))\n"
+                        "spec.loader.exec_module(mod)\n"
+                        "sys.path.remove(str(main_path.parent))\n"
+                        "for name in ('runtime', 'permissions', 'agent'):\n"
+                        "    sys.modules.pop(name, None)\n"
+                        "rt = mod._load_sibling_module('runtime')\n"
+                        "assert hasattr(rt, 'bootstrap_runtime')\n"
+                        "assert 'permissions' in sys.modules\n"
+                    ),
+                ],
+                cwd=td,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

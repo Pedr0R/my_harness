@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import importlib
-import importlib.util
 import pathlib
 import re
 import sys
@@ -59,24 +58,23 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 
 
 def _load_sibling_module(module_name: str) -> Any:
-    """Importa módulo irmão com fallback por arquivo para instalações editáveis antigas."""
+    """Importa módulo irmão com fallback de sys.path para instalações editáveis antigas."""
     try:
         return importlib.import_module(module_name)
-    except ModuleNotFoundError:
-        module_path = pathlib.Path(__file__).resolve().parent / f"{module_name}.py"
-        if not module_path.is_file():
+    except ModuleNotFoundError as exc:
+        sibling_dir = pathlib.Path(__file__).resolve().parent
+        missing_top = (exc.name or "").split(".", 1)[0]
+        has_sibling = (
+            bool(missing_top)
+            and ((sibling_dir / f"{missing_top}.py").is_file() or (sibling_dir / missing_top).is_dir())
+        )
+        if not has_sibling:
             raise
-        spec = importlib.util.spec_from_file_location(module_name, module_path)
-        if spec is None or spec.loader is None:
-            raise
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = module
-        try:
-            spec.loader.exec_module(module)
-        except Exception:
-            sys.modules.pop(module_name, None)
-            raise
-        return module
+        sibling_str = str(sibling_dir)
+        if sibling_str not in sys.path:
+            sys.path.insert(0, sibling_str)
+        importlib.invalidate_caches()
+        return importlib.import_module(module_name)
 
 
 def __getattr__(name: str) -> Any:
