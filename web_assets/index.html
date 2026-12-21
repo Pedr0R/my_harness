@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="pt-BR" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>◈ myhns — SWE-Agent Web UI</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 10' shape-rendering='crispEdges'%3E%3Crect width='22' height='10' rx='2' fill='%230F0D15'/%3E%3Crect x='10' y='1' width='2' height='1' fill='%23F0ABFC'/%3E%3Cg fill='%23C4B5FD'%3E%3Crect x='4' y='3' width='2' height='1'/%3E%3Crect x='6' y='2' width='10' height='2'/%3E%3Crect x='16' y='3' width='2' height='1'/%3E%3Crect x='3' y='4' width='3' height='2'/%3E%3Crect x='8' y='4' width='2' height='1'/%3E%3Crect x='12' y='4' width='2' height='1'/%3E%3Crect x='16' y='4' width='3' height='2'/%3E%3Crect x='4' y='6' width='14' height='2'/%3E%3Crect x='4' y='8' width='2' height='1'/%3E%3Crect x='6' y='8' width='2' height='2'/%3E%3Crect x='14' y='8' width='2' height='2'/%3E%3Crect x='16' y='8' width='2' height='1'/%3E%3C/g%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <aside id="sidebar" class="sidebar" aria-label="Sessões e controles">
+      <div class="sidebar-header">
+        <div class="brand-lockup">
+          <svg class="rig-svg rig-svg--compact" viewBox="0 0 22 10" shape-rendering="crispEdges" role="img" aria-label="Mascote Rig">
+            <rect class="rig-antenna" x="10" y="1" width="2" height="1" />
+            <g class="rig-chassis">
+              <rect x="4" y="3" width="2" height="1" />
+              <rect x="6" y="2" width="10" height="2" />
+              <rect x="16" y="3" width="2" height="1" />
+              <rect x="3" y="4" width="3" height="2" />
+              <rect x="8" y="4" width="2" height="1" />
+              <rect x="12" y="4" width="2" height="1" />
+              <rect x="16" y="4" width="3" height="2" />
+              <rect x="4" y="6" width="14" height="2" />
+              <rect x="4" y="8" width="2" height="1" />
+              <rect x="6" y="8" width="2" height="2" />
+              <rect x="14" y="8" width="2" height="2" />
+              <rect x="16" y="8" width="2" height="1" />
+            </g>
+          </svg>
+          <div class="brand-text">
+            <span class="brand-title"><span class="brand-glyph" aria-hidden="true">◈</span> myhns</span>
+            <span id="version-badge" class="version-badge">v0.1.0</span>
+          </div>
+        </div>
+        <button id="sidebar-close-btn" class="icon-btn sidebar-close-btn" type="button" aria-label="Fechar barra lateral">✕</button>
+      </div>
+
+      <div class="sidebar-action">
+        <button id="new-session-btn" class="btn btn-primary btn-full" type="button" data-testid="new-session-btn">
+          <span aria-hidden="true">+</span> Nova sessão
+        </button>
+      </div>
+
+      <section class="sidebar-section sidebar-sessions" aria-label="Sessões salvas">
+        <div class="section-header">
+          <h2 class="section-title">Sessões</h2>
+          <span id="sessions-count" class="section-meta">0</span>
+        </div>
+        <div id="sessions-list" class="sessions-list" data-testid="sessions-list" role="list">
+          <div class="sessions-empty">Nenhuma sessão salva</div>
+        </div>
+      </section>
+
+      <section class="sidebar-section" aria-label="Métricas da sessão">
+        <div class="card metrics-card" data-testid="metrics-card">
+          <div class="card-header">
+            <h2 class="section-title">Métricas</h2>
+            <span id="metric-interactions" class="metric-chip" title="Interações na sessão">0 interações</span>
+          </div>
+          <div class="metric-row">
+            <div class="metric-labels">
+              <span class="metric-label">Turnos</span>
+              <span id="metric-turns-text" class="metric-value">0 / 0</span>
+            </div>
+            <div class="progress-track" role="progressbar" aria-label="Progresso de turnos">
+              <div id="metric-turns-bar" class="progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+          <div class="metric-row">
+            <div class="metric-labels">
+              <span class="metric-label">Custo est.</span>
+              <span id="metric-cost-text" class="metric-value">$0.0000 / $0.00</span>
+            </div>
+            <div class="progress-track" role="progressbar" aria-label="Progresso de custo">
+              <div id="metric-cost-bar" class="progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="sidebar-section" aria-label="Provedor e modelo">
+        <div class="card control-card">
+          <h2 class="section-title">Provedor &amp; Modelo</h2>
+          <form id="provider-form" class="provider-form" autocomplete="off">
+            <label class="field-label" for="provider-select">Provedor</label>
+            <select id="provider-select" class="field-control" data-testid="provider-select" aria-label="Provedor de modelo">
+              <option value="gemini">gemini</option>
+            </select>
+
+            <label class="field-label" for="model-input">Modelo</label>
+            <input
+              id="model-input"
+              class="field-control mono"
+              type="text"
+              placeholder="ex: gemini-2.5-flash"
+              data-testid="model-input"
+              aria-label="Nome do modelo"
+            >
+
+            <button id="provider-apply-btn" class="btn btn-secondary btn-full" type="submit" data-testid="provider-apply-btn">
+              Aplicar
+            </button>
+            <div id="provider-feedback" class="inline-feedback" role="status" aria-live="polite" hidden></div>
+          </form>
+        </div>
+      </section>
+
+      <section class="sidebar-section sidebar-footer" aria-label="Seletor de tema">
+        <h2 class="section-title">Tema</h2>
+        <div class="theme-segmented" role="group" aria-label="Escolher tema visual">
+          <button
+            type="button"
+            class="theme-btn is-active"
+            data-theme-value="dark"
+            data-testid="theme-btn-dark"
+            aria-pressed="true"
+          >dark</button>
+          <button
+            type="button"
+            class="theme-btn"
+            data-theme-value="light"
+            data-testid="theme-btn-light"
+            aria-pressed="false"
+          >light</button>
+          <button
+            type="button"
+            class="theme-btn"
+            data-theme-value="colorblind"
+            data-testid="theme-btn-colorblind"
+            aria-pressed="false"
+          >colorblind</button>
+        </div>
+      </section>
+    </aside>
+
+    <div class="main-column">
+      <header class="topbar" aria-label="Barra de contexto e estado">
+        <div class="topbar-left">
+          <button
+            id="sidebar-toggle-btn"
+            class="icon-btn sidebar-toggle-btn"
+            type="button"
+            aria-label="Abrir barra lateral"
+            data-testid="sidebar-toggle"
+          >☰</button>
+          <div class="workspace-pill" id="workspace-pill" title="Workspace ativo">
+            <span class="pill-dot" aria-hidden="true">◈</span>
+            <span id="workspace-path" class="workspace-path mono">Carregando workspace…</span>
+          </div>
+          <div id="provider-model-pill" class="status-pill status-pill--brand mono" title="Provedor e modelo ativos">
+            —
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div class="popover-anchor">
+            <div class="checkpoint-group">
+              <span id="checkpoint-pill" class="status-pill" data-testid="checkpoint-pill" title="Status do Git Checkpoint">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="checkpoint-text">Git: —</span>
+              </span>
+              <button
+                id="undo-btn"
+                class="btn btn-ghost btn-sm"
+                type="button"
+                disabled
+                data-testid="undo-btn"
+                title="Reverter última alteração do agente (/undo)"
+              >
+                ↶ Rollback
+              </button>
+            </div>
+
+            <div id="undo-popover" class="popover popover--warning" role="dialog" aria-label="Confirmar rollback" hidden>
+              <div class="popover-title">▲ Confirmar rollback (/undo)</div>
+              <p class="popover-body">
+                Reverter o workspace para o último Git checkpoint salvo? Arquivos modificados pelo agente serão restaurados.
+              </p>
+              <div class="popover-actions">
+                <button id="undo-cancel-btn" class="btn btn-ghost btn-sm" type="button" data-testid="undo-cancel-btn">
+                  Cancelar
+                </button>
+                <button id="undo-confirm-btn" class="btn btn-warning btn-sm" type="button" data-testid="undo-confirm-btn">
+                  Confirmar rollback
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="popover-anchor">
+            <button
+              id="guardrails-pill"
+              class="status-pill status-pill--interactive"
+              type="button"
+              aria-expanded="false"
+              data-testid="guardrails-pill"
+              title="Ver detalhes dos guardrails"
+            >
+              <span class="status-dot status-dot--ok" aria-hidden="true"></span>
+              <span id="guardrails-text">4/4 ativos</span>
+            </button>
+            <div id="guardrails-popover" class="popover" role="region" aria-label="Detalhes dos guardrails" hidden>
+              <div class="popover-title">◈ Guardrails de segurança</div>
+              <ul id="guardrails-list" class="guardrails-list"></ul>
+            </div>
+          </div>
+
+          <button
+            id="auto-approve-toggle"
+            class="toggle-pill"
+            type="button"
+            aria-pressed="false"
+            data-testid="auto-approve-toggle"
+            title="Alternar aprovação automática de ferramentas na sessão"
+          >
+            <span class="toggle-indicator" aria-hidden="true"></span>
+            <span>auto-approve</span>
+          </button>
+        </div>
+      </header>
+
+      <main id="chat-scroll" class="chat-canvas" aria-label="Conversa com o agente">
+        <section id="empty-state" class="empty-state" data-testid="empty-state">
+          <div class="empty-card">
+            <svg class="rig-svg rig-svg--hero" viewBox="0 0 22 10" shape-rendering="crispEdges" role="img" aria-label="Mascote Rig do myhns">
+              <rect class="rig-antenna" x="10" y="1" width="2" height="1" />
+              <g class="rig-chassis">
+                <rect x="4" y="3" width="2" height="1" />
+                <rect x="6" y="2" width="10" height="2" />
+                <rect x="16" y="3" width="2" height="1" />
+                <rect x="3" y="4" width="3" height="2" />
+                <rect x="8" y="4" width="2" height="1" />
+                <rect x="12" y="4" width="2" height="1" />
+                <rect x="16" y="4" width="3" height="2" />
+                <rect x="4" y="6" width="14" height="2" />
+                <rect x="4" y="8" width="2" height="1" />
+                <rect x="6" y="8" width="2" height="2" />
+                <rect x="14" y="8" width="2" height="2" />
+                <rect x="16" y="8" width="2" height="1" />
+              </g>
+            </svg>
+            <h1 class="empty-title">
+              <span class="brand-glyph" aria-hidden="true">◈</span> myhns
+              <span id="empty-version" class="version-badge">v0.1.0</span>
+            </h1>
+            <p class="empty-subtitle">
+              SWE-Agent local com ferramentas de arquivo, shell, diffs e aprovação humana.
+            </p>
+            <div class="empty-meta">
+              <div class="empty-meta-row">
+                <span class="empty-meta-key">Workspace</span>
+                <span id="empty-workspace" class="empty-meta-val mono">—</span>
+              </div>
+              <div class="empty-meta-row">
+                <span class="empty-meta-key">Guardrails</span>
+                <span id="empty-guardrails" class="empty-meta-val">4/4 ativos</span>
+              </div>
+              <div class="empty-meta-row">
+                <span class="empty-meta-key">Modelo</span>
+                <span id="empty-model" class="empty-meta-val mono">—</span>
+              </div>
+            </div>
+            <div class="starter-chips" aria-label="Sugestões rápidas">
+              <button type="button" class="starter-chip" data-prompt="Faça um resumo da arquitetura deste repositório e liste os principais módulos.">
+                Explorar arquitetura do repo
+              </button>
+              <button type="button" class="starter-chip" data-prompt="Execute a suíte de testes do projeto e me informe se há falhas.">
+                Rodar testes do projeto
+              </button>
+              <button type="button" class="starter-chip" data-prompt="Verifique o git status e explique as alterações pendentes no workspace.">
+                Inspecionar git status
+              </button>
+              <button type="button" class="starter-chip" data-prompt="Procure por TODOs ou pontos de melhoria no código.">
+                Buscar TODOs e melhorias
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <div id="messages-container" class="messages-container" data-testid="messages-container" aria-live="polite"></div>
+      </main>
+
+      <section id="hitl-container" class="hitl-container" hidden aria-label="Confirmação humana necessária">
+        <div class="hitl-card" data-testid="hitl-card" role="alertdialog" aria-labelledby="hitl-title">
+          <div class="hitl-header">
+            <div class="hitl-badge" id="hitl-title">
+              <span aria-hidden="true">▲</span> Confirmação humana necessária
+            </div>
+            <div class="hitl-meta">
+              <span id="hitl-tool-name" class="hitl-tool-pill mono">bash</span>
+              <span id="hitl-agent-badge" class="subagent-badge mono" hidden></span>
+              <span id="hitl-rule-badge" class="rule-badge mono" hidden></span>
+            </div>
+          </div>
+
+          <div id="hitl-preview" class="hitl-preview"></div>
+
+          <div class="hitl-footer">
+            <input
+              id="hitl-reason-input"
+              class="field-control hitl-reason-input"
+              type="text"
+              placeholder="Motivo da recusa (opcional — enviado ao agente se recusar)"
+              data-testid="hitl-reason-input"
+              aria-label="Motivo da recusa"
+            >
+            <div class="hitl-actions">
+              <button
+                id="hitl-approve-btn"
+                class="btn btn-success"
+                type="button"
+                data-testid="hitl-approve-btn"
+              >
+                ✓ Aprovar
+              </button>
+              <button
+                id="hitl-reject-btn"
+                class="btn btn-danger"
+                type="button"
+                data-testid="hitl-reject-btn"
+              >
+                ✕ Recusar
+              </button>
+              <button
+                id="hitl-approve-all-btn"
+                class="btn btn-warning"
+                type="button"
+                data-testid="hitl-approve-all-btn"
+              >
+                ▲ Aprovar todas na sessão
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <footer class="composer-footer">
+        <form id="chat-form" class="composer-box">
+          <span class="composer-prompt mono" aria-hidden="true">❯</span>
+          <textarea
+            id="chat-input"
+            class="composer-input"
+            rows="1"
+            placeholder="Envie uma tarefa ao agente… (ou /undo, /theme dark|light|colorblind)"
+            data-testid="chat-input"
+            aria-label="Mensagem para o agente"
+          ></textarea>
+          <button
+            id="send-btn"
+            class="btn btn-primary composer-send"
+            type="submit"
+            data-testid="send-btn"
+          >
+            Enviar
+          </button>
+        </form>
+        <div class="composer-hint">
+          <span><kbd>Enter</kbd> enviar · <kbd>Shift</kbd>+<kbd>Enter</kbd> nova linha</span>
+          <span id="stream-status-hint" class="mono"></span>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
