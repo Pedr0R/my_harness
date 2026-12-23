@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -72,21 +73,21 @@ describe("backendLauncher", () => {
   describe("resolveRepoRoot", () => {
     it("resolves two levels above the electron directory by default", () => {
       delete process.env.MYHNS_REPO_ROOT;
-      const electronDir = path.resolve("C:", "workspace", "my_harness", "desktop", "electron");
+      const electronDir = path.resolve(os.tmpdir(), "workspace", "my_harness", "desktop", "electron");
       expect(launcher.resolveRepoRoot(electronDir)).toBe(path.resolve(electronDir, "..", ".."));
     });
 
     it("honors MYHNS_REPO_ROOT override when set", () => {
-      const customRoot = path.resolve("C:", "custom", "repo");
+      const customRoot = path.resolve(os.tmpdir(), "custom", "repo");
       process.env.MYHNS_REPO_ROOT = customRoot;
-      expect(launcher.resolveRepoRoot(path.resolve("C:", "ignored", "electron"))).toBe(customRoot);
+      expect(launcher.resolveRepoRoot(path.resolve(os.tmpdir(), "ignored", "electron"))).toBe(customRoot);
     });
   });
 
   describe("buildBackendLaunchSpec", () => {
     it("constructs web_ui command, arguments, cwd, and PYTHONPATH", () => {
-      const repoRoot = path.resolve("C:", "projects", "my_harness");
-      const workspaceDir = path.resolve("C:", "projects", "target_repo");
+      const repoRoot = path.resolve(os.tmpdir(), "projects", "my_harness");
+      const workspaceDir = path.resolve(os.tmpdir(), "projects", "target_repo");
       const spec = launcher.buildBackendLaunchSpec({
         port: 8765,
         host: "127.0.0.1",
@@ -113,8 +114,8 @@ describe("backendLauncher", () => {
     });
 
     it("falls back to MYHNS_PYTHON and prepends repoRoot without duplicating PYTHONPATH", () => {
-      const repoRoot = path.resolve("C:", "projects", "my_harness");
-      const existingLib = path.resolve("C:", "libs", "extra");
+      const repoRoot = path.resolve(os.tmpdir(), "projects", "my_harness");
+      const existingLib = path.resolve(os.tmpdir(), "libs", "extra");
 
       const first = launcher.buildBackendLaunchSpec({
         port: 9001,
@@ -138,7 +139,7 @@ describe("backendLauncher", () => {
     });
 
     it("rejects out-of-range ports", () => {
-      const repoRoot = path.resolve("C:", "projects", "my_harness");
+      const repoRoot = path.resolve(os.tmpdir(), "projects", "my_harness");
       expect(() => launcher.buildBackendLaunchSpec({ port: 0, repoRoot })).toThrow(RangeError);
       expect(() => launcher.buildBackendLaunchSpec({ port: 70000, repoRoot })).toThrow(RangeError);
     });
