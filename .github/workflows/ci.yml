@@ -31,7 +31,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install google-genai httpx python-dotenv pytest
+          pip install google-genai httpx python-dotenv fastapi uvicorn pytest
 
       - name: Run pytest
         run: pytest -v
@@ -52,10 +52,37 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install google-genai httpx python-dotenv ruff
+          pip install google-genai httpx python-dotenv fastapi uvicorn ruff
 
       - name: Run ruff lint
         run: ruff check .
 
       - name: Run codebase analyzer
         run: python .agents/skills/analyze-codebase/scripts/analyze.py
+
+  desktop-ui:
+    name: React & Electron UI Checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck, test, and build
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
